@@ -25,6 +25,26 @@ function unexpectedUrlAuthorities(content: string): string[] {
   });
 }
 
+const PINNED_VERSION = packageVersion();
+// An indirect pin is only valid when it resolves through a fixed build ARG; the
+// default value of that ARG is asserted in tests/devcontainer.test.ts.
+const INDIRECT_PIN = /^\$\{[A-Z_]+\}$/;
+
+// A registry fetch must name exactly the pinned version. Anything else — `@0`,
+// `@0.35.x`, `@^0.35.0`, `@latest`, or no spec at all (`npx --yes open-scaffold`)
+// — is a mutable remote selection, not a reviewed release.
+function unpinnedOpenScaffoldRefs(content: string): string[] {
+  const offenders: string[] = [];
+  for (const match of content.matchAll(/open-scaffold@([^\s`"')]+)/gi)) {
+    const spec = match[1].replace(/[.,;:]+$/, '');
+    if (spec !== PINNED_VERSION && !INDIRECT_PIN.test(spec)) offenders.push(match[0]);
+  }
+  const bare =
+    /\b(?:npx(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+(?:i|install)\s+(?:-g|--global)\s+open-scaffold(?!@))/gi;
+  for (const match of content.matchAll(bare)) offenders.push(match[0]);
+  return offenders;
+}
+
 function walk(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const full = join(dir, entry.name);
@@ -44,6 +64,30 @@ describe('generated scaffold is offline-clean (#324)', () => {
     expect(unexpectedUrlAuthorities(examples.join('\n'))).toEqual(['http://localhost-backup', 'http://']);
   });
 
+  it('accepts an exact version and rejects ranges, tags, or unpinned fetches', () => {
+    expect(unpinnedOpenScaffoldRefs(`npx open-scaffold@${PINNED_VERSION} handoff`)).toEqual([]);
+    expect(unpinnedOpenScaffoldRefs('npm install -g "open-scaffold@${OPEN_SCAFFOLD_VERSION}"')).toEqual([]);
+    expect(
+      unpinnedOpenScaffoldRefs(
+        [
+          'npx open-scaffold@0',
+          'npx open-scaffold@0.35.x',
+          'npx open-scaffold@^0.35.0',
+          'npx open-scaffold@latest',
+          'npx --yes open-scaffold',
+          'npm install -g open-scaffold',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      'open-scaffold@0',
+      'open-scaffold@0.35.x',
+      'open-scaffold@^0.35.0',
+      'open-scaffold@latest',
+      'npx --yes open-scaffold',
+      'npm install -g open-scaffold',
+    ]);
+  });
+
   for (const tier of TIERS) {
     it(`${tier} tier: no unpinned npx, registry install, github, or live URL in generated files`, () => {
       const target = mkdtempSync(join(tmpdir(), `osc-offline-${tier}-`));
@@ -54,10 +98,9 @@ describe('generated scaffold is offline-clean (#324)', () => {
         for (const file of files) {
           const content = readFileSync(file, 'utf8');
           const where = `${tier}:${relative(target, file)}`;
-          // Pinned `npx open-scaffold@<version>` is allowed; unpinned npx and @latest are not.
-          expect(content, where).not.toMatch(/npx\s+open-scaffold(?!@\d)/i);
-          expect(content, where).not.toMatch(/open-scaffold@latest/i);
-          expect(content, where).not.toMatch(/npm\s+(?:i|install)\s+(?:-g|--global)\s+open-scaffold(?!@\d)/i);
+          // Only an exact pinned version (directly or through the devcontainer
+          // build ARG) is allowed; ranges, tags, and unpinned fetches are not.
+          expect(unpinnedOpenScaffoldRefs(content), where).toEqual([]);
           expect(content, where).not.toMatch(/github\.com/i);
           expect(unexpectedUrlAuthorities(content), where).toEqual([]);
         }
