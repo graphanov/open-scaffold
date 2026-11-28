@@ -31,18 +31,33 @@ const PINNED_VERSION = packageVersion();
 const INDIRECT_PIN = /^\$\{[A-Z_]+\}$/;
 
 // A registry fetch must name exactly the pinned version. Anything else — `@0`,
-// `@0.35.x`, `@^0.35.0`, `@latest`, or no spec at all (`npx --yes open-scaffold`)
-// — is a mutable remote selection, not a reviewed release.
+// `@0.35.x`, `@^0.35.0`, `@latest`, or no spec at all (`npx --yes open-scaffold`,
+// `npx --package=open-scaffold`) — is a mutable remote selection, not a reviewed
+// release.
 function unpinnedOpenScaffoldRefs(content: string): string[] {
-  const offenders: string[] = [];
-  for (const match of content.matchAll(/open-scaffold@([^\s`"')]+)/gi)) {
-    const spec = match[1].replace(/[.,;:]+$/, '');
-    if (spec !== PINNED_VERSION && !INDIRECT_PIN.test(spec)) offenders.push(match[0]);
+  const found: Array<{ index: number; text: string }> = [];
+  const pinned = (spec: string) => spec === PINNED_VERSION || INDIRECT_PIN.test(spec);
+  const trim = (spec: string) => spec.replace(/[.,;:]+$/, '');
+  const add = (match: RegExpMatchArray) => found.push({ index: match.index ?? 0, text: match[0] });
+
+  // `open-scaffold@<spec>` in a command position. The `--package=` prefix is
+  // checked below, so skip it here to avoid reporting the same fetch twice.
+  for (const match of content.matchAll(/(--package=)?open-scaffold@([^\s`"')]+)/gi)) {
+    if (match[1] || pinned(trim(match[2]))) continue;
+    add(match);
   }
+  // `--package=open-scaffold[@<spec>]` embeds the package in an option value
+  // (npm exec / npx); a bare name there is another unpinned fetch.
+  for (const match of content.matchAll(/--package=(["']?)open-scaffold(?:@([^\s"'`)]+))?\1/gi)) {
+    if (match[2] !== undefined && pinned(trim(match[2]))) continue;
+    add(match);
+  }
+  // Bare `npx`/`npm` invocations with no version spec at all.
   const bare =
-    /\b(?:npx(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+(?:i|install)\s+(?:-g|--global)\s+open-scaffold(?!@))/gi;
-  for (const match of content.matchAll(bare)) offenders.push(match[0]);
-  return offenders;
+    /\b(?:npx(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+(?:i|install)\s+(?:-g|--global)\s+open-scaffold(?!@)|npm\s+exec\s+open-scaffold(?!@))/gi;
+  for (const match of content.matchAll(bare)) add(match);
+
+  return found.sort((a, b) => a.index - b.index).map((entry) => entry.text);
 }
 
 function walk(dir: string): string[] {
@@ -65,8 +80,12 @@ describe('generated scaffold is offline-clean (#324)', () => {
   });
 
   it('accepts an exact version and rejects ranges, tags, or unpinned fetches', () => {
-    expect(unpinnedOpenScaffoldRefs(`npx open-scaffold@${PINNED_VERSION} handoff`)).toEqual([]);
-    expect(unpinnedOpenScaffoldRefs('npm install -g "open-scaffold@${OPEN_SCAFFOLD_VERSION}"')).toEqual([]);
+    const allowed = [
+      `npx open-scaffold@${PINNED_VERSION} handoff`,
+      'npm install -g "open-scaffold@${OPEN_SCAFFOLD_VERSION}"',
+      `npx --package=open-scaffold@${PINNED_VERSION} -- osc`,
+    ];
+    for (const line of allowed) expect(unpinnedOpenScaffoldRefs(line), line).toEqual([]);
     expect(
       unpinnedOpenScaffoldRefs(
         [
@@ -76,6 +95,9 @@ describe('generated scaffold is offline-clean (#324)', () => {
           'npx open-scaffold@latest',
           'npx --yes open-scaffold',
           'npm install -g open-scaffold',
+          'npx --package=open-scaffold -- osc',
+          'npx --package=open-scaffold@0.35.x -- osc',
+          'npm exec open-scaffold',
         ].join('\n'),
       ),
     ).toEqual([
@@ -85,6 +107,9 @@ describe('generated scaffold is offline-clean (#324)', () => {
       'open-scaffold@latest',
       'npx --yes open-scaffold',
       'npm install -g open-scaffold',
+      '--package=open-scaffold',
+      '--package=open-scaffold@0.35.x',
+      'npm exec open-scaffold',
     ]);
   });
 
