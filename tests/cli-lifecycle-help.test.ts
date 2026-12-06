@@ -18,9 +18,8 @@ type HelpCase = {
 const topLevelHelpSections = [
   'First-read demo:',
   'Stable core protocol:',
-  'Run-packet generation (no runtime spawning):',
-  'Lab and experimental:',
   'Diagnostics and advanced:',
+  'Deprecated legacy surfaces (still functional in 0.36.x; scheduled for future removal):',
 ];
 
 // 170: capture surfaces in full help because it is a stable record command with
@@ -77,38 +76,37 @@ const topLevelHelpCommands = [
   'removed/repositioned: osc work, osc dashboard, osc metrics, osc study, osc ab, broad osc doctor checks',
 ];
 
-// 167: core help re-centered on handoff/analyze/gate; the $-verb harness grammar
-// is advanced-only pending removal (plan 168).
+// 215: core help leads with the clean Two-Gear shift handover notebook and
+// observed proof loop; deprecated legacy surfaces move to help --all.
 const coreHelpSections = [
   'Start:',
-  'Handoff (compile the work record into a resume packet):',
-  'Review and gate (judgment over recorded attempts):',
-  'Structured intent (optional criteria source for claims-vs-actual checks):',
+  'Handover & observed proof (Gear 1 — everyday shifts, zero plan ceremony):',
+  'Passive capture & MCP:',
+  'Plans (Gear 2 — opt-in for multi-shift or multi-person work):',
   'More:',
 ];
 
-// 170: capture appears in core help under Record so finished-session transcript
-// extraction is discoverable without pushing advanced/lab commands onto first read.
 const coreHelpCommands = [
+  'osc init [--target <dir>] [--instructions agents|claude|none] [--skill user|repo|none] [--dry-run] [--non-interactive]',
   'osc first-run',
-  'osc init --tier <min|standard|max> --target <dir>',
   'osc handoff [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]',
+  'osc handover [--state <text>] [--decision <text>]... [--dead-end <text>]... [--next <text>] [--archive]',
+  'osc note',
+  'osc check [--json] -- <command> [args...]',
   'osc resume [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]',
-  'osc review <loop-dir> [--compact] [--format <terminal|markdown|json>]',
-  'osc analyze <loop-dir> [--compact] [--format <terminal|markdown|json>]',
-  'osc gate <loop-dir> [--judge-action <continue|stop_impossible|stop_blocked>] [--format <terminal|markdown|json>]',
+  'osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect]',
+  'osc capture verify <record> [--json]',
+  'osc mcp serve [--repo <path>]',
   'osc status [--json]',
   'osc plan new <slug> --stage <active|backlog|blocked>',
   'osc amend <plan-slug> [--message <text>]',
   'osc evidence new <slug>',
-  'osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect]',
-  'osc capture verify <record> [--json]',
   'osc verify [--evidence-chain]',
   'osc close <plan-slug> [--message <text>] [--recover-mission]',
   'osc help --all',
 ];
 
-const advancedOnlyCommands = ['osc evolve', 'osc harness', 'osc dispatch', 'osc cockpit', 'osc bench', 'osc prove', 'osc audit', 'osc mcp serve'];
+const advancedOnlyCommands = ['osc review', 'osc gate', 'osc evolve', 'osc harness', 'osc dispatch', 'osc cockpit', 'osc bench', 'osc prove', 'osc audit'];
 
 const cases: HelpCase[] = [
   {
@@ -206,9 +204,8 @@ describe('top-level help', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
-    // 167: the $-verb harness grammar left the public surface; core help leads
-    // with the record/handoff/review identity.
-    expect(result.stdout).toContain('Records, handoff packets, and cheap-model review');
+    // 215: core help leads with the Two-Gear shift handover notebook and observed proof loop.
+    expect(result.stdout).toContain('Shift handover notebook and observed proof for AI-assisted work.');
 
     for (const section of coreHelpSections) {
       expect(result.stdout).toContain(section);
@@ -229,7 +226,7 @@ describe('top-level help', () => {
 
       expect(result.status).toBe(0);
       expect(result.stderr).toBe('');
-      expect(result.stdout).toContain('MISSION.md → plan → run packet/amendment → evidence → verification → close');
+      expect(result.stdout).toContain('Shift handover notebook (.osc/) + observed checks + opt-in plans');
 
       for (const section of topLevelHelpSections) {
         expect(result.stdout).toContain(section);

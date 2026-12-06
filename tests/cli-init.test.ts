@@ -196,7 +196,8 @@ describe('osc init CLI', () => {
 
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
-    expect(result.stdout).toContain('Usage: osc init --tier <min|standard|max> --target <dir> [--force]');
+    expect(result.stdout).toContain('Usage: osc init [--target <dir>]');
+    expect(result.stdout).toContain('osc init --tier <min|standard|max> --target <dir> [--force]');
     expect(result.stdout).toContain('osc init --from-existing --tier min --target <dir> [--force]');
     expect(result.stdout).not.toContain('Unknown option for init');
     expect(result.stdout).not.toContain('Run binding options:');
@@ -208,12 +209,26 @@ describe('osc init CLI', () => {
     expect(result.status).toBe(2);
     expect(result.stdout).toBe('');
     expect(result.stderr).toContain('Unknown option for init: --json');
-    expect(result.stderr).toContain('Usage: osc init --tier <min|standard|max> --target <dir> [--force]');
+    expect(result.stderr).toContain('osc init --tier <min|standard|max> --target <dir> [--force]');
     expect(result.stderr).not.toContain('Run binding options:');
   });
 
-  it('treats missing init operands as an error, not help', () => {
-    const result = spawnSync(tsx, [cli, 'init'], { encoding: 'utf8' });
+  it('defaults osc init without legacy flags to the clean 3-file .osc/ layout', () => {
+    const target = tempTarget();
+    const result = spawnSync(tsx, [cli, 'init', '--target', target], { encoding: 'utf8' });
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(result.stdout).toContain('Initialized clean Open Scaffold');
+    expect(existsSync(join(target, '.osc/context.md'))).toBe(true);
+    expect(existsSync(join(target, '.osc/handover.md'))).toBe(true);
+    expect(existsSync(join(target, '.osc/.gitignore'))).toBe(true);
+    expect(existsSync(join(target, 'MISSION.md'))).toBe(false);
+  });
+
+  it('requires --tier when legacy --from-existing is passed without a tier', () => {
+    const target = tempTarget();
+    const result = spawnSync(tsx, [cli, 'init', '--from-existing', '--target', target], { encoding: 'utf8' });
 
     expect(result.status).toBe(2);
     expect(result.stdout).toBe('');

@@ -7,6 +7,7 @@ import {
   type EvolutionJudgeAction,
 } from './evolution.js';
 import { compileResume, MAX_RESUME_MAX_CHARS, MIN_RESUME_MAX_CHARS } from './resume.js';
+import { evaluateCheckReceipts, observeGitState, readShiftHandover } from './shift.js';
 import {
   closePlan,
   createEvidenceNoteSkeleton,
@@ -164,13 +165,23 @@ export function listMcpTools(): McpToolDefinition[] {
     },
     {
       name: 'get_handoff',
-      description: 'Compile the handoff/resume packet from repo truth: mission digest, active plan with acceptance criteria, latest run state, lessons, and the next bounded action. Read-only; equivalent to `osc handoff`.',
+      description: 'Compile the handoff/resume packet from repo truth: project context, branch-aware shift handover, observed git and check receipts (with FRESH/STALE status), active plan if any, and the next action. Read-only; equivalent to `osc handoff`.',
       inputSchema: objectSchema({
         plan: { type: 'string' },
         ambient_session: { type: 'string' },
         max_chars: { type: 'integer', minimum: MIN_RESUME_MAX_CHARS, maximum: MAX_RESUME_MAX_CHARS },
       }),
       outputSchema: objectSchema({ packet: { type: 'string' }, summary: { type: 'object' } }, ['packet', 'summary']),
+    },
+    {
+      name: 'get_shift',
+      description: 'Read the branch-aware Gear 1 shift handover, live observed git state, and observed check receipts (including STALE warnings). Read-only.',
+      inputSchema: objectSchema({ branch: { type: 'string' } }),
+      outputSchema: objectSchema({
+        shift: { type: 'object' },
+        observed_git: { type: 'object' },
+        observed_checks: { type: 'array' },
+      }, ['shift', 'observed_git', 'observed_checks']),
     },
     {
       name: 'analyze_loop',
@@ -260,6 +271,12 @@ export function callMcpTool(name: string, args: unknown, context: McpToolContext
       return listAmendments(context.root, requiredString(input, 'slug'));
     case 'get_handoff':
       return getHandoff(context.root, input);
+    case 'get_shift': {
+      const observedGit = observeGitState(context.root);
+      const shift = readShiftHandover(context.root, optionalString(input, 'branch'), observedGit);
+      const observedChecks = evaluateCheckReceipts(context.root, observedGit);
+      return { shift, observed_git: observedGit, observed_checks: observedChecks };
+    }
     case 'analyze_loop':
       return analyzeLoop(context.root, input);
     case 'gate_loop':

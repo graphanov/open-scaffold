@@ -50,8 +50,9 @@ const cleanupBaselineLoc = 20_890;
 // 205: allow evidence-chain stdout to drain before natural exit (+1 readable maintained line).
 // 324: supply-chain hardening — bare-osc generated instructions, a pinned-npx fallback (generated templates, human docs, and first-run guidance), https/loopback enforcement for reviewer and cockpit endpoints, untrusted marking for remote text, refusal of npx-cache hook paths, and a shared packageVersion helper replacing three duplicates (+27 readable maintained lines, +1 file).
 // 312: partial-close diagnostic error, missing-stamp detection notice on ordinary retry, and idempotent --recover-mission recovery route (+58 readable maintained lines, no new file).
-const cleanupTargetLoc = 17_113;
-const cleanupTargetFiles = 42;
+// 215: v0.36.0 clean 3-file .osc/ init (interactive/idempotent), branch-aware Gear 1 shift handovers, deterministic osc check -- <cmd> stale-aware proof receipts, and MCP get_shift while retaining deprecated legacy surfaces for backward compatibility (+966 readable maintained lines, +1 file: src/shift.ts; legacy removal scheduled for 0.37/0.40).
+const cleanupTargetLoc = 18_079;
+const cleanupTargetFiles = 43;
 
 interface MaintainedSourceFile {
   path: string;
@@ -93,7 +94,7 @@ describe('framework cleanup maintained-source metric', () => {
     expect(files.map((file) => file.path)).toContain('src/cli.ts');
     expect(files.map((file) => file.path)).toContain('packages/runtime-omx/src/index.ts');
     expect(files.every((file) => maintainedRoots.some((root) => file.path === root || file.path.startsWith(`${root}/`)))).toBe(true);
-    expect(cleanupTargetLoc).toBe(17_113);
+    expect(cleanupTargetLoc).toBe(18_079);
     expect(totalLoc).toBeLessThanOrEqual(cleanupTargetLoc);
     expect(totalLoc).toBeLessThanOrEqual(cleanupBaselineLoc);
     expect(files.length).toBeLessThanOrEqual(cleanupTargetFiles);

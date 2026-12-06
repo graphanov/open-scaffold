@@ -4,6 +4,7 @@ import { buildAmbientTrustReport, type AmbientTrustReport } from './capture.js';
 import { redactPacketText } from './handoff.js';
 import { loadAcceptedImprovements, readFeedback } from './feedback.js';
 import { inspectScaffold, parseChecklist, parsePlanFile, type ChecklistItem, type PlanSummary } from './scaffold.js';
+import { evaluateCheckReceipts, observeGitState, readShiftHandover, type EvaluatedCheckReceipt, type ObservedGitState, type ShiftHandoverState } from './shift.js';
 
 export const RESUME_SCHEMA = 'open-scaffold.resume.v1';
 export const DEFAULT_RESUME_MAX_CHARS = 4000;
@@ -53,6 +54,9 @@ export interface ResumeSummary {
   ambient_capture: ResumeAmbientCapture;
   repair_hypothesis: string | null;
   lessons: { count: number; slugs: string[] };
+  shift_handover?: ShiftHandoverState;
+  observed_git?: ObservedGitState;
+  observed_checks?: EvaluatedCheckReceipt[];
   next_commands: string[];
   boundary: {
     read_only: true;
@@ -116,9 +120,12 @@ function pickActivePlan(actives: PlanSummary[], requested?: string): { picked: P
 }
 
 function missionDigest(root: string): string {
-  const path = join(root, 'MISSION.md');
-  if (!existsSync(path)) return '';
-  try { if (!lstatSync(path).isFile()) return ''; } catch { return ''; }
+  const candidates = [join(root, 'MISSION.md'), join(root, '.osc', 'context.md')];
+  const path = candidates.find((candidate) => {
+    if (!existsSync(candidate)) return false;
+    try { return lstatSync(candidate).isFile(); } catch { return false; }
+  });
+  if (!path) return '';
   const body = readFileSync(path, 'utf8')
     .split(/\r?\n/)
     .filter((line) => !/^#/.test(line.trim()))
@@ -361,6 +368,8 @@ function deriveNextAction(input: {
   verificationSteps: string[];
   evidencePath: string | null;
   commandPrefix: string;
+  shiftHandover: ShiftHandoverState;
+  observedChecks: EvaluatedCheckReceipt[];
 }): NextAction {
   const command = input.commandPrefix;
   if (!input.scaffoldPresent) {
@@ -424,13 +433,41 @@ function deriveNextAction(input: {
       `${command} plan move <slug> --to active`, `${command} plan new <slug> --stage active`,
     );
   }
+  if (input.shiftHandover.present) {
+    const staleChecks = input.observedChecks.filter((item) => item.freshness === 'stale');
+    if (staleChecks.length > 0) {
+      return nextAction(
+        `Re-run stale verification check (${staleChecks[0].command}: ${staleChecks[0].stale_reason ?? 'code changed'}) before handing off.`,
+        `${command} check -- ${staleChecks[0].command}`,
+        `${command} handover`,
+      );
+    }
+    if (input.shiftHandover.sections.next_step) {
+      return nextAction(
+        input.shiftHandover.sections.next_step,
+        `${command} check -- <test-command>`,
+        `${command} handover`,
+      );
+    }
+    return nextAction(
+      `Update ${input.shiftHandover.path} with current progress or run a verified check (plans are opt-in for multi-shift work).`,
+      `${command} handover --state "<status>" --next "<next step>"`,
+      `${command} check -- <test-command>`,
+    );
+  }
   return nextAction('No active plan. Create the next bounded slice.', `${command} plan new <slug> --stage active`);
 }
 
-function statusLine(input: { scaffoldPresent: boolean; missionDefined: boolean; plan: ResumeActivePlan | null; backlogCount: number }): string {
+function statusLine(input: { scaffoldPresent: boolean; missionDefined: boolean; plan: ResumeActivePlan | null; backlogCount: number; shiftHandover: ShiftHandoverState }): string {
   if (!input.scaffoldPresent) return 'no scaffold detected';
   if (!input.missionDefined) return 'mission undefined';
-  if (!input.plan) return `no active plan; ${input.backlogCount} backlog plan(s)`;
+  if (!input.plan) {
+    if (input.shiftHandover.present) {
+      const branchLabel = input.shiftHandover.branch ? `branch ${input.shiftHandover.branch}` : 'default branch';
+      return `shift handover (${branchLabel}; ${input.shiftHandover.path})`;
+    }
+    return `no active plan; ${input.backlogCount} backlog plan(s)`;
+  }
   const total = input.plan.acceptance_criteria.length;
   const checked = input.plan.acceptance_criteria.filter((item) => item.checked).length;
   return `active plan ${input.plan.slug}; ${checked}/${total} acceptance criteria complete`;
@@ -479,11 +516,41 @@ function renderAmbientCapture(summary: ResumeSummary, mode: 'full' | 'brief' | '
   return lines;
 }
 
+function renderShiftAndProof(summary: ResumeSummary): string[] {
+  const lines: string[] = [];
+  const shift = summary.shift_handover;
+  if (shift?.present) {
+    lines.push(`## Shift handover (${shift.path})`, '');
+    if (shift.sections.state) lines.push(`State: ${shift.sections.state}`);
+    if (shift.sections.decisions.length) lines.push('Decisions:', ...shift.sections.decisions.slice(0, 4).map((d) => `- ${d}`));
+    if (shift.sections.dead_ends.length) lines.push('Dead ends:', ...shift.sections.dead_ends.slice(0, 4).map((d) => `- ${d}`));
+    if (shift.sections.verified.length) lines.push('Verified:', ...shift.sections.verified.slice(0, 4).map((v) => `- ${v}`));
+    if (shift.sections.next_step) lines.push(`Next step: ${shift.sections.next_step}`);
+    lines.push('');
+  }
+  const checks = summary.observed_checks ?? [];
+  const git = summary.observed_git;
+  if (checks.length > 0 || (shift?.present && git?.is_git_repo)) {
+    lines.push('## Observed proof', '');
+    if (git?.is_git_repo) {
+      const dirty = git.dirty_count > 0 ? `${git.dirty_count} dirty file(s)` : 'clean working tree';
+      lines.push(`Git: branch=${git.branch ?? 'detached'} @ ${git.head_short ?? 'no-commits'} (${dirty})${git.diff_stat ? `; ${git.diff_stat}` : ''}`);
+    }
+    for (const check of checks.slice(0, 4)) {
+      const freshness = check.freshness === 'stale' ? `STALE (${check.stale_reason ?? 'changed'})` : check.freshness.toUpperCase();
+      lines.push(`- [${check.status.toUpperCase()} | ${freshness}] \`${check.command}\` (${check.duration_ms}ms @ ${check.head_short ?? 'local'})`);
+    }
+    lines.push('');
+  }
+  return lines;
+}
+
 function renderPacket(summary: ResumeSummary, extras: { missionText: string; verificationSteps: string[]; acCap: number; includeLessons: boolean; ambientMode: 'full' | 'brief' | 'none' }): string {
   const plan = summary.active_plan;
   const lines = ['# Resume Packet', '', `Status: ${summary.status}`, '', '## Mission', '',
     summary.mission.defined ? (extras.missionText || 'Mission is defined in MISSION.md.') : 'Mission is not defined yet.', '',
-    ...(plan ? [`## Active plan: ${plan.slug}`, ''] : ['## Active plan', '', 'None.', ''])];
+    ...renderShiftAndProof(summary),
+    ...(plan ? [`## Active plan: ${plan.slug}`, ''] : summary.shift_handover?.present ? [] : ['## Active plan', '', 'None.', ''])];
   if (plan) {
     if (plan.goal) lines.push(`Goal: ${redactPacketText(plan.goal, 280)}`, '');
     const total = plan.acceptance_criteria.length;
@@ -548,7 +615,11 @@ function renderCompactPacket(summary: ResumeSummary, maxChars: number): string {
 
 function compileHasRealScaffold(root: string): boolean {
   try {
-    return lstatSync(join(root, '.osc')).isDirectory() && lstatSync(join(root, '.osc', 'plans')).isDirectory();
+    if (!lstatSync(join(root, '.osc')).isDirectory()) return false;
+    const hasPlans = existsSync(join(root, '.osc', 'plans')) && lstatSync(join(root, '.osc', 'plans')).isDirectory();
+    const hasClean = (existsSync(join(root, '.osc', 'context.md')) && lstatSync(join(root, '.osc', 'context.md')).isFile())
+      || (existsSync(join(root, '.osc', 'handover.md')) && lstatSync(join(root, '.osc', 'handover.md')).isFile());
+    return hasPlans || hasClean;
   } catch {
     return false;
   }
@@ -603,6 +674,11 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
       }
     : null;
   const lessonsList = scaffoldPresent ? safeAcceptedLessons(root) : [];
+  const observedGit = observeGitState(root);
+  const shiftHandover = scaffoldPresent
+    ? readShiftHandover(root, undefined, observedGit)
+    : { present: false, path: '.osc/handover.md', branch: observedGit.branch, is_branch_scoped: false, sections: { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' } };
+  const observedChecks = scaffoldPresent ? evaluateCheckReceipts(root, observedGit) : [];
   const ambient = compileAmbientCapture(root, options.ambientSession);
   const amendments = listAmendments(root, picked).map((id) => redactPacketText(id, 180));
   const evidence = listEvidence(root);
@@ -621,8 +697,11 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
     verificationSteps,
     evidencePath: planEvidence ? redactPacketText(planEvidence, 220) : null,
     commandPrefix: options.commandPrefix ?? 'osc',
+    shiftHandover,
+    observedChecks,
   });
 
+  const includeShiftFields = shiftHandover.present || observedChecks.length > 0;
   const summary: ResumeSummary = {
     schema: RESUME_SCHEMA,
     mission: { defined: scaffold.mission.defined },
@@ -632,13 +711,14 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
       done_slices: (scaffold.plans.done ?? []).map((plan) => redactPacketText(plan.slug, 160)),
       evidence: evidence.map((evidencePath) => redactPacketText(evidencePath, 220)),
     },
-    status: statusLine({ scaffoldPresent, missionDefined: scaffold.mission.defined, plan: activePlan, backlogCount: scaffold.plans.backlog?.length ?? 0 }),
+    status: statusLine({ scaffoldPresent, missionDefined: scaffold.mission.defined, plan: activePlan, backlogCount: scaffold.plans.backlog?.length ?? 0, shiftHandover }),
     next_bounded_action: next.action,
     other_active_plans: publicOtherActivePlans,
     latest_run: publicRun,
     ambient_capture: ambient,
     repair_hypothesis: repairHypothesis,
     lessons: { count: lessonsList.length, slugs: lessonsList.map((lesson) => redactPacketText(lesson.slug, 160)) },
+    ...(includeShiftFields ? { shift_handover: shiftHandover, observed_git: observedGit, observed_checks: observedChecks } : {}),
     next_commands: next.commands,
     boundary: {
       read_only: true,

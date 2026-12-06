@@ -15,6 +15,8 @@ const coreForbiddenPatterns = [
 
 const coreProcessAllowedFiles = new Set([
   join(coreSrcRoot, 'evidence.ts'),
+  // Read-only git state observation and explicit user-requested `osc check -- <cmd>` receipt capture (never spawns AI runtimes).
+  join(coreSrcRoot, 'shift.ts'),
 ]);
 
 const runtimeForbiddenPatterns = [

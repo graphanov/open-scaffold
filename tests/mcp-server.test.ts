@@ -718,6 +718,7 @@ const readContractCalls: Array<{ name: string; args: ContractRecord }> = [
   { name: 'search_plans', args: { query: 'MCP' } },
   { name: 'list_amendments', args: { slug: '001-sample' } },
   { name: 'get_handoff', args: {} },
+  { name: 'get_shift', args: {} },
   { name: 'analyze_loop', args: { loop_dir: '.osc/evolution/001-sample-loop' } },
   { name: 'gate_loop', args: { loop_dir: '.osc/evolution/001-sample-loop' } },
 ];

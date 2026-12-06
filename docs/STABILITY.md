@@ -2,7 +2,7 @@
 
 This page is the single home for Open Scaffold's maturity boundary: what is stable, what is experimental, what is future, and what the project does not claim. Other surfaces state their promise once and link here.
 
-The short version: Open Scaffold is on a pre-1.0 line (`v0.35.x`). The stable core is the work loop and its record — `MISSION.md` → plan → run packet or amendment → evidence → verification → close — plus the handoff/review/gate helpers (`osc first-run`, `osc handoff`, `osc review`, `osc gate`, `osc pr check`, `osc compare`, `osc trace`). Core runtime launch, root adapter dispatch, and the old harness command grammar are not current-package promises.
+The short version: Open Scaffold is on a pre-1.0 line (`v0.36.x`). The stable core is the Two-Gear `.osc/` shift handover notebook and observed proof loop — `osc init` → `osc handover`/`osc note` → `osc check -- <cmd>` → `osc handoff` (plus opt-in Gear 2 plans: `osc plan new` → `osc amend` → `osc evidence new` → `osc verify` → `osc close`, and `osc mcp serve`). Existing `0.35.x` root `MISSION.md` repos remain fully supported with zero forced migration. Legacy AI-judge/evolution, runtime-packet, benchmark, and chat-cockpit commands are deprecated in `0.36.x` (still functional, scheduled for future removal).
 
 ## Honest limits
 
@@ -44,12 +44,13 @@ These surfaces are intended to remain usable across the current pre-1.0 hardenin
 
 The stable day-two CLI surface is:
 
-- `osc first-run` as guided repo initialization for the minimum work record
-- `osc handoff` as the public read-only packet that lets a fresh session continue from repo truth
+- `osc init` (clean 3-file `.osc/` default + 2-question interactive/scriptable setup; legacy `--tier min|standard|max` kept for backward compatibility)
+- `osc first-run` as guided repo initialization for the legacy mission + plan workflow
+- `osc handoff` as the public read-only packet compiling context, branch shift handover, live git state, observed checks (with `FRESH`/`STALE` status), and any active plan
+- `osc handover` / `osc note` to record branch-aware Gear 1 shift handovers (`.osc/handover.md` on default branch, `.osc/shifts/<branch>.md` on feature branches)
+- `osc check -- <cmd>` to execute a local verification command and save a stale-aware observed receipt
 - `osc resume` as the original/back-compat alias for `osc handoff`
-- `osc review` as the public recorded-attempt review command (`osc analyze` is the original synonym)
-- `osc gate` as the stop/continue gate over recorded attempts
-- `osc init`
+- `osc mcp serve` (`get_handoff`, `get_shift`, plans, mission, status, evidence)
 - `osc status`
 - `osc plan new`
 - `osc plan validate`
@@ -173,10 +174,9 @@ A version is live only after the registry/package smoke checks and GitHub Releas
 
 The core surface is `osc help`; the full backend/lab surface is `osc help --all`.
 
-Pivot note (plan 168): the core surface is `handoff` / `review` / `gate` plus
-the structured-intent commands. `osc analyze` remains a synonym for `osc review`.
-The old harness grammar, root adapter commands, root dispatch command, and
-runtime-package `review`/`ultrareview` command names were removed/repositioned.
+Pivot note (v0.36.0 / plan 215): the core surface is now the Two-Gear `.osc/` handover & observed-proof workflow (`init`, `handoff`, `handover`/`note`, `check`, `capture`, `mcp serve`, plus opt-in `plan`/`amend`/`evidence`/`verify`/`close`). Legacy AI-judge/evolution (`review`, `analyze`, `gate`, `evolve`), run-packet/runtime (`run`, `delegate`, `start`, `runtimes`), chat-cockpit (`cockpit`), and benchmark/feedback (`bench`, `prove`, `feedback`, `eval`, `audit`) commands remain functional in `0.36.x` for backward compatibility and are marked **deprecated** in `osc help --all` ahead of future removal.
+
+Historical pivot note (plan 168): the old harness grammar, root adapter commands, root dispatch command, and runtime-package `review`/`ultrareview` command names were removed/repositioned.
 Migration recipe for external execution now stops at a reviewable run packet:
 
 ```bash

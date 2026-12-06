@@ -1,7 +1,7 @@
 {
   "name": "open-scaffold",
-  "version": "0.35.1",
-  "description": "Pre-1.0 repo-native work-record CLI for AI-agent handoff, evidence, and review.",
+  "version": "0.36.0",
+  "description": "Pre-1.0 git-native shift handover notebook and observed proof CLI for AI-assisted work.",
   "license": "MIT",
   "repository": {
     "type": "git",
