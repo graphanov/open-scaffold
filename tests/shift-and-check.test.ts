@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { initializeCleanScaffold } from '../src/init.js';
 import { callMcpTool } from '../src/mcp-tools.js';
 import { compileResume } from '../src/resume.js';
-import { evaluateCheckReceipts, sanitizeBranchSlug } from '../src/shift.js';
+import { evaluateCheckReceipts, sanitizeBranchSlug, writeShiftHandover } from '../src/shift.js';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const tsx = join(repoRoot, 'node_modules/.bin/tsx');
@@ -158,6 +158,17 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const handoverText = readFileSync(join(dir, '.osc/handover.md'), 'utf8');
     expect(handoverText).not.toContain('ghp_123456789012345678901234567890123456');
     expect(handoverText).toContain('Shift 2');
+
+    // Rapid same-timestamp archives (A -> B -> C) must never overwrite earlier archive snapshots.
+    const fixedNow = new Date('2026-12-06T23:50:00.123Z');
+    writeShiftHandover(dir, { reset: true, state: 'State A', now: fixedNow });
+    const arch1 = writeShiftHandover(dir, { archive: true, reset: true, state: 'State B', now: fixedNow });
+    const arch2 = writeShiftHandover(dir, { archive: true, reset: true, state: 'State C', now: fixedNow });
+    expect(arch1.archivedPath).toBeTruthy();
+    expect(arch2.archivedPath).toBeTruthy();
+    expect(arch1.archivedPath).not.toBe(arch2.archivedPath);
+    expect(readFileSync(join(dir, arch1.archivedPath!), 'utf8')).toContain('State A');
+    expect(readFileSync(join(dir, arch2.archivedPath!), 'utf8')).toContain('State B');
   });
 
   it('invalidates check receipts when an existing file inside a new untracked directory changes', () => {

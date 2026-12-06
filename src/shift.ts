@@ -462,14 +462,23 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
 
   if (options.archive && isContainedRegularFile(absRoot, target.absolutePath)) {
     const now = options.now ?? new Date();
-    const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const stamp = now.toISOString().replace(/[-:.]/g, '');
     const slug = target.branch ? sanitizeBranchSlug(target.branch) : 'handover';
-    const relArchive = `.osc/shifts/archive/${stamp}-${slug}.md`;
-    const absArchive = join(absRoot, relArchive);
-    assertScaffoldWriteDestination(absRoot, absArchive, 'file');
-    mkdirSync(dirname(absArchive), { recursive: true });
-    writeFileSync(absArchive, readFileSync(target.absolutePath, 'utf8'), 'utf8');
-    archivedPath = relArchive;
+    const priorContent = readFileSync(target.absolutePath, 'utf8');
+    for (let suffix = 0; ; suffix += 1) {
+      const relArchive = `.osc/shifts/archive/${stamp}-${slug}${suffix === 0 ? '' : `-${suffix + 1}`}.md`;
+      const absArchive = join(absRoot, relArchive);
+      assertScaffoldWriteDestination(absRoot, absArchive, 'file');
+      mkdirSync(dirname(absArchive), { recursive: true });
+      try {
+        writeFileSync(absArchive, priorContent, { encoding: 'utf8', flag: 'wx' });
+        archivedPath = relArchive;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'EEXIST' && suffix < 1000) continue;
+        throw error;
+      }
+    }
   }
 
   const attachBranchChecks = !options.branch || options.branch.trim() === gitState.branch;
