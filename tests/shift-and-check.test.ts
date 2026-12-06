@@ -250,19 +250,35 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const untrackedInPkg = join(pkgDir, 'new.ts');
     writeFileSync(untrackedInPkg, 'export const v = 1;\n', 'utf8');
 
-    const run = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log(1)'], {
+    // Long (>120 chars) argument with significant double spaces must be preserved losslessly in replay_argv.
+    const longScript = `const label = "spacing   kept   ${'x'.repeat(120)}"; console.log(label.length);`;
+    const run = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', longScript], {
       cwd: spacedSubdir,
       encoding: 'utf8',
     });
     expect(run.status, run.stderr).toBe(0);
     expect(evaluateCheckReceipts(pkgDir)[0]?.freshness).toBe('fresh');
+    expect(evaluateCheckReceipts(pkgDir)[0]?.replay_argv).toEqual(['node', '-e', longScript]);
 
     // Editing the untracked file inside the nested scaffold must flip the receipt STALE.
     writeFileSync(untrackedInPkg, 'export const v = 2;\n', 'utf8');
     const resumed = compileResume(pkgDir);
     expect(resumed.summary.observed_checks?.[0]?.freshness).toBe('stale');
-    // Stale rerun command must shell-quote both the spaced working directory and arguments with metacharacters.
-    expect(resumed.summary.next_commands[0]).toContain("cd 'sub dir'");
-    expect(resumed.summary.next_commands[0]).toContain("'console.log(1)'");
+    // Stale rerun command must shell-quote both the spaced working directory and exact lossless long argument.
+    expect(resumed.summary.next_commands[0]).toBe(`(cd 'sub dir' && osc check -- node -e '${longScript}')`);
+    expect(resumed.summary.next_commands[0]).not.toContain('…');
+
+    // Absolute executable path (redacted for packet safety) must not produce a corrupted "[local-path omitted]" rerun.
+    const absRun = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log(2)'], {
+      cwd: pkgDir,
+      encoding: 'utf8',
+    });
+    expect(absRun.status, absRun.stderr).toBe(0);
+    writeFileSync(untrackedInPkg, 'export const v = 3;\n', 'utf8');
+    const afterAbsEdit = compileResume(pkgDir);
+    const absReceipt = afterAbsEdit.summary.observed_checks?.find((c) => c.command.includes('console.log(2)'));
+    expect(absReceipt?.replay_argv).toBeNull();
+    expect(afterAbsEdit.summary.next_commands[0]).toBe('osc check -- <test-command>');
+    expect(afterAbsEdit.summary.next_commands[0]).not.toContain('[local-path omitted]');
   });
 });

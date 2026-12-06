@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import { redactPacketText } from './handoff.js';
+import { redactLocalText, redactPacketText } from './handoff.js';
 import { assertScaffoldWriteDestination } from './init.js';
 import { redactSecrets } from './redaction.js';
 import { parseMarkdownSections } from './scaffold.js';
@@ -15,6 +15,7 @@ const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CHECK_TAIL_CHARS = 1000;
 const MAX_CHECK_TAIL_LINES = 12;
 const MAX_UNTRACKED_HASH_BYTES = 2 * 1024 * 1024;
+const MAX_REPLAY_ARGV_CHARS = 1024;
 
 export interface ObservedGitState {
   is_git_repo: boolean;
@@ -74,6 +75,7 @@ export interface CheckReceipt {
   cwd: string;
   command: string;
   argv: string[];
+  replay_argv: string[] | null;
   exit_code: number;
   status: 'pass' | 'fail';
   duration_ms: number;
@@ -459,13 +461,26 @@ function checkSlug(command: string, argv: string[], branch: string | null, relCw
   return `${branchPart}--${cwdPart}${cmdPart}-${hash}`;
 }
 
-function relativeCheckCwd(absRoot: string, execCwd: string): string {
+function safeReplayArgv(commandArgs: string[]): string[] | null {
+  if (!commandArgs.length) return null;
+  let totalChars = 0;
+  for (const arg of commandArgs) {
+    if (/[\r\n\0]/.test(arg)) return null;
+    if (redactLocalText(arg) !== arg) return null;
+    totalChars += arg.length;
+    if (totalChars > MAX_REPLAY_ARGV_CHARS) return null;
+  }
+  return [...commandArgs];
+}
+
+function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; lossless: boolean } {
   const realRoot = (() => { try { return realpathSync(absRoot); } catch { return absRoot; } })();
   const realExec = (() => { try { return realpathSync(execCwd); } catch { return execCwd; } })();
   const rel = relative(realRoot, realExec).replace(/\\/g, '/');
-  if (!rel || rel === '.') return '.';
-  if (rel.startsWith('..') || /^[A-Za-z]:/.test(rel)) return '.';
-  return redactPacketText(rel, 120);
+  if (!rel || rel === '.') return { cwd: '.', lossless: true };
+  if (rel.startsWith('..') || /^[A-Za-z]:/.test(rel)) return { cwd: '.', lossless: false };
+  const display = redactPacketText(rel, 120);
+  return { cwd: display, lossless: display === rel && !/[\r\n\0]/.test(rel) };
 }
 
 function ensureOscStateIgnored(root: string): void {
@@ -494,7 +509,7 @@ export function runObservedCheck(
   }
   const absRoot = resolve(root);
   const execCwd = options.cwd ? resolve(options.cwd) : absRoot;
-  const relCwd = relativeCheckCwd(absRoot, execCwd);
+  const { cwd: relCwd, lossless: cwdLossless } = relativeCheckCwd(absRoot, execCwd);
   const [cmd, ...args] = commandArgs;
   const started = Date.now();
   const result = spawnSync(cmd, args, {
@@ -527,6 +542,7 @@ export function runObservedCheck(
     cwd: relCwd,
     command: commandDisplay,
     argv: commandArgs.map((part) => redactPacketText(part, 120)),
+    replay_argv: cwdLossless ? safeReplayArgv(commandArgs) : null,
     exit_code: exitCode,
     status: exitCode === 0 ? 'pass' : 'fail',
     duration_ms: durationMs,
@@ -570,7 +586,13 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<CheckReceipt>;
       if (parsed.schema !== CHECK_RECEIPT_SCHEMA || typeof parsed.command !== 'string') continue;
       if (currentGit.is_git_repo && currentGit.branch && parsed.branch && parsed.branch !== currentGit.branch) continue;
-      receipts.push({ ...(parsed as CheckReceipt), cwd: typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : '.' });
+      receipts.push({
+        ...(parsed as CheckReceipt),
+        cwd: typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : '.',
+        replay_argv: Array.isArray(parsed.replay_argv) && parsed.replay_argv.every((v) => typeof v === 'string')
+          ? parsed.replay_argv
+          : null,
+      });
     } catch {
       continue;
     }

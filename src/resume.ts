@@ -439,12 +439,14 @@ function deriveNextAction(input: {
       const stale = staleChecks[0];
       const quoteArg = (value: string) => (/^[A-Za-z0-9_./:@=+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
       const cwdHint = stale.cwd && stale.cwd !== '.' ? ` (in ${stale.cwd})` : '';
-      const checkCmd = stale.argv?.length
-        ? `${command} check -- ${stale.argv.map(quoteArg).join(' ')}`
-        : `${command} check -- ${stale.command}`;
-      const rerun = stale.cwd && stale.cwd !== '.'
-        ? `(cd ${quoteArg(stale.cwd)} && ${checkCmd})`
-        : checkCmd;
+      const cwdReplayable = !stale.cwd || stale.cwd === '.' || (!/[\r\n\0]/.test(stale.cwd) && !stale.cwd.includes('…') && !stale.cwd.includes('[local-path omitted]') && !stale.cwd.includes('[REDACTED]'));
+      const canReplay = Boolean(stale.replay_argv && stale.replay_argv.length > 0 && cwdReplayable);
+      const rerun = canReplay
+        ? (() => {
+          const checkCmd = `${command} check -- ${stale.replay_argv!.map(quoteArg).join(' ')}`;
+          return stale.cwd && stale.cwd !== '.' ? `(cd ${quoteArg(stale.cwd)} && ${checkCmd})` : checkCmd;
+        })()
+        : `${command} check -- <test-command>`;
       return nextAction(
         `Re-run stale verification check (${stale.command}${cwdHint}: ${stale.stale_reason ?? 'code changed'}) before handing off.`,
         rerun,
