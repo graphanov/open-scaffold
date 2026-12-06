@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initializeCleanScaffold } from '../src/init.js';
 import { callMcpTool } from '../src/mcp-tools.js';
 import { compileResume } from '../src/resume.js';
+import { evaluateCheckReceipts, sanitizeBranchSlug } from '../src/shift.js';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const tsx = join(repoRoot, 'node_modules/.bin/tsx');
@@ -43,25 +44,54 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(readFileSync(join(dir, '.osc/handover.md'), 'utf8')).toContain('Main baseline ready');
 
     execFileSync('git', ['checkout', '-b', 'feat/auth-refresh'], { cwd: dir, stdio: 'ignore' });
+    const expectedShiftPath = `.osc/shifts/${sanitizeBranchSlug('feat/auth-refresh')}.md`;
     const branchOut = execFileSync(tsx, [
       cli, 'note',
       '--state', 'Implemented token rotation',
       '--dead-end', 'In-memory mutex deadlocked on retry',
       '--next', 'Add expiry edge-case test',
     ], { cwd: dir, encoding: 'utf8' });
-    expect(branchOut).toContain('Updated shift handover: .osc/shifts/feat-auth-refresh.md');
-    expect(existsSync(join(dir, '.osc/shifts/feat-auth-refresh.md'))).toBe(true);
+    expect(branchOut).toContain(`Updated shift handover: ${expectedShiftPath}`);
+    expect(existsSync(join(dir, expectedShiftPath))).toBe(true);
     // Main's handover.md stayed completely untouched — zero PR merge conflict!
     expect(readFileSync(join(dir, '.osc/handover.md'), 'utf8')).toContain('Main baseline ready');
 
     const resumed = compileResume(dir);
-    expect(resumed.summary.shift_handover?.path).toBe('.osc/shifts/feat-auth-refresh.md');
+    expect(resumed.summary.shift_handover?.path).toBe(expectedShiftPath);
     expect(resumed.summary.shift_handover?.is_branch_scoped).toBe(true);
     expect(resumed.summary.shift_handover?.sections.state).toBe('Implemented token rotation');
     expect(resumed.summary.shift_handover?.sections.dead_ends).toContain('In-memory mutex deadlocked on retry');
-    expect(resumed.packet).toContain('## Shift handover (.osc/shifts/feat-auth-refresh.md)');
+    expect(resumed.packet).toContain(`## Shift handover (${expectedShiftPath})`);
     expect(resumed.packet).toContain('Add expiry edge-case test');
     expect(resumed.summary.next_bounded_action).toBe('Add expiry edge-case test');
+  });
+
+  it('preserves distinct branch identities when slugs normalize similarly or truncate long names', () => {
+    const dir = gitRepoFixture();
+    const slashSlug = sanitizeBranchSlug('feat/auth');
+    const dashSlug = sanitizeBranchSlug('feat-auth');
+    expect(slashSlug).not.toBe(dashSlug);
+
+    const longPrefix = `feat/${'segment-'.repeat(12)}`;
+    expect(sanitizeBranchSlug(`${longPrefix}alpha`)).not.toBe(sanitizeBranchSlug(`${longPrefix}beta`));
+
+    execFileSync('git', ['checkout', '-b', 'feat/auth'], { cwd: dir, stdio: 'ignore' });
+    execFileSync(tsx, [cli, 'handover', '--state', 'Slash branch state', '--decision', 'Use OAuth'], { cwd: dir, encoding: 'utf8' });
+
+    execFileSync('git', ['checkout', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'feat-auth'], { cwd: dir, stdio: 'ignore' });
+    execFileSync(tsx, [cli, 'handover', '--state', 'Dash branch state', '--decision', 'Use API keys'], { cwd: dir, encoding: 'utf8' });
+
+    const dashResume = compileResume(dir);
+    expect(dashResume.summary.shift_handover?.path).toBe(`.osc/shifts/${dashSlug}.md`);
+    expect(dashResume.summary.shift_handover?.sections.state).toBe('Dash branch state');
+    expect(dashResume.summary.shift_handover?.sections.decisions).toEqual(['Use API keys']);
+
+    execFileSync('git', ['checkout', 'feat/auth'], { cwd: dir, stdio: 'ignore' });
+    const slashResume = compileResume(dir);
+    expect(slashResume.summary.shift_handover?.path).toBe(`.osc/shifts/${slashSlug}.md`);
+    expect(slashResume.summary.shift_handover?.sections.state).toBe('Slash branch state');
+    expect(slashResume.summary.shift_handover?.sections.decisions).toEqual(['Use OAuth']);
   });
 
   it('records observed check receipts via osc check and automatically flips them to STALE when files change', () => {
@@ -128,5 +158,44 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const handoverText = readFileSync(join(dir, '.osc/handover.md'), 'utf8');
     expect(handoverText).not.toContain('ghp_123456789012345678901234567890123456');
     expect(handoverText).toContain('Shift 2');
+  });
+
+  it('invalidates check receipts when an existing file inside a new untracked directory changes', () => {
+    const dir = gitRepoFixture();
+    const untrackedDir = join(dir, 'new-src');
+    mkdirSync(untrackedDir, { recursive: true });
+    const untrackedFile = join(untrackedDir, 'app.ts');
+    writeFileSync(untrackedFile, 'export const version = 1;\n', 'utf8');
+
+    const run = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log("ok")'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(run.status).toBe(0);
+    expect(evaluateCheckReceipts(dir)[0]?.freshness).toBe('fresh');
+
+    // Same byte-length edit inside an untracked directory must invalidate the receipt immediately.
+    writeFileSync(untrackedFile, 'export const version = 2;\n', 'utf8');
+    const afterEdit = evaluateCheckReceipts(dir);
+    expect(afterEdit[0]?.freshness).toBe('stale');
+    expect(afterEdit[0]?.stale_reason).toBe('working tree modified after check');
+  });
+
+  it('keeps initial check receipt FRESH in a repo that did not yet have .osc/.gitignore', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osc-no-init-check-'));
+    tempRoots.push(dir);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+    writeFileSync(join(dir, 'index.ts'), 'export const ok = true;\n', 'utf8');
+    execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+    const run = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log("ok")'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(run.status).toBe(0);
+    expect(evaluateCheckReceipts(dir)[0]?.freshness).toBe('fresh');
   });
 });

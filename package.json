@@ -60,6 +60,7 @@
     "packages/runtime-omx/README.md",
     "python",
     "README.md",
+    "SKILL.md",
     "SECURITY.md",
     "LICENSE",
     "amend.sh",

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { redactPacketText } from './handoff.js';
 import { assertScaffoldWriteDestination } from './init.js';
@@ -14,6 +14,7 @@ const DEFAULT_BRANCHES = new Set(['main', 'master']);
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CHECK_TAIL_CHARS = 1000;
 const MAX_CHECK_TAIL_LINES = 12;
+const MAX_UNTRACKED_HASH_BYTES = 2 * 1024 * 1024;
 
 export interface ObservedGitState {
   is_git_repo: boolean;
@@ -93,6 +94,7 @@ function runGit(root: string, args: string[]): string | null {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
       timeout: 5000,
     });
   } catch {
@@ -100,14 +102,67 @@ function runGit(root: string, args: string[]): string | null {
   }
 }
 
-export function sanitizeBranchSlug(branch: string): string {
-  const cleaned = branch
+function slugifySegment(value: string, maxLen: number): string {
+  const cleaned = value
     .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^[.-]+|[.-]+$/g, '');
   if (!cleaned || cleaned === '.' || cleaned === '..') return 'shift';
-  return cleaned.slice(0, 80);
+  return cleaned.slice(0, maxLen).replace(/[.-]+$/g, '') || 'shift';
+}
+
+export function sanitizeBranchSlug(branch: string): string {
+  const raw = branch.trim();
+  const prefix = slugifySegment(raw, 64);
+  const hash = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  return `${prefix}-${hash}`;
+}
+
+interface PorcelainEntry {
+  xy: string;
+  path: string;
+  origPath?: string;
+}
+
+function parsePorcelainZ(raw: string): PorcelainEntry[] {
+  const tokens = raw.split('\0');
+  const entries: PorcelainEntry[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token || token.length < 4) continue;
+    const xy = token.slice(0, 2);
+    const path = token.slice(3);
+    let origPath: string | undefined;
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      origPath = tokens[i + 1] || undefined;
+      i += 1;
+    }
+    entries.push({ xy, path, origPath });
+  }
+  return entries;
+}
+
+function hashUntrackedPath(root: string, relPath: string): string {
+  const absPath = join(root, relPath);
+  try {
+    const st = lstatSync(absPath);
+    if (st.isSymbolicLink()) {
+      const linkHash = createHash('sha256').update(readlinkSync(absPath), 'utf8').digest('hex').slice(0, 16);
+      return `${relPath}:symlink:${linkHash}`;
+    }
+    if (st.isFile()) {
+      if (st.size <= MAX_UNTRACKED_HASH_BYTES) {
+        const contentHash = createHash('sha256').update(readFileSync(absPath)).digest('hex').slice(0, 16);
+        return `${relPath}:file:${st.size}:${contentHash}`;
+      }
+      return `${relPath}:large:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    }
+    return `${relPath}:other:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return `${relPath}:missing`;
+  }
 }
 
 export function observeGitState(root: string): ObservedGitState {
@@ -132,32 +187,27 @@ export function observeGitState(root: string): ObservedGitState {
   const headShort = headSha ? headSha.slice(0, 7) : null;
   const headSubjectRaw = headSha ? runGit(root, ['log', '-1', '--pretty=%s'])?.trim() ?? null : null;
   const headSubject = headSubjectRaw ? redactPacketText(headSubjectRaw, 120) : null;
-  const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=normal']) ?? '';
-  const statusLines = statusPorcelain.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  // Exclude gitignored .osc/state/ and track actual repo changes for staleness.
-  const trackedLines = statusLines.filter((line) => !line.slice(3).startsWith('.osc/state/'));
-  const dirtyFiles = trackedLines
+  const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all', '-z']) ?? '';
+  const trackedEntries = parsePorcelainZ(statusPorcelain).filter(
+    (entry) => entry.path !== '.osc/state' && !entry.path.startsWith('.osc/state/'),
+  );
+  const dirtyFiles = trackedEntries
     .slice(0, 20)
-    .map((line) => redactPacketText(line.slice(3).trim(), 120))
+    .map((entry) => redactPacketText(entry.path, 120))
     .filter(Boolean);
   const diffStatRaw = runGit(root, ['diff', '--stat']) ?? '';
   const diffStatSummary = diffStatRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? null;
-  const untrackedMeta = trackedLines
-    .filter((line) => line.startsWith('?? '))
-    .map((line) => {
-      const rel = line.slice(3).trim();
-      try {
-        const st = lstatSync(join(root, rel));
-        return `${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-      } catch {
-        return `${rel}:missing`;
-      }
-    });
+  const statusFingerprintLines = trackedEntries.map((entry) =>
+    entry.origPath ? `${entry.xy} ${entry.origPath} -> ${entry.path}` : `${entry.xy} ${entry.path}`,
+  );
+  const untrackedFingerprints = trackedEntries
+    .filter((entry) => entry.xy === '??')
+    .map((entry) => hashUntrackedPath(root, entry.path));
   const fingerprintInput = [
     headSha ?? 'no-head',
-    ...trackedLines,
+    ...statusFingerprintLines,
     '---untracked---',
-    ...untrackedMeta,
+    ...untrackedFingerprints,
     '---diff---',
     runGit(root, ['diff', '--no-color']) ?? '',
     '---cached---',
@@ -172,7 +222,7 @@ export function observeGitState(root: string): ObservedGitState {
     head_sha: headSha,
     head_short: headShort,
     head_subject: headSubject,
-    dirty_count: trackedLines.length,
+    dirty_count: trackedEntries.length,
     dirty_files: dirtyFiles,
     diff_stat: diffStatSummary ? redactPacketText(diffStatSummary, 120) : null,
     working_tree_fingerprint: workingTreeFingerprint,
@@ -344,9 +394,12 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
     archivedPath = relArchive;
   }
 
-  const freshChecks = evaluateCheckReceipts(absRoot, gitState)
-    .filter((receipt) => receipt.freshness === 'fresh')
-    .map((receipt) => `${receipt.command} -> ${receipt.status.toUpperCase()} (${receipt.head_short ?? 'local'}, ${receipt.duration_ms}ms)`);
+  const attachBranchChecks = !options.branch || options.branch.trim() === gitState.branch;
+  const freshChecks = attachBranchChecks
+    ? evaluateCheckReceipts(absRoot, gitState)
+      .filter((receipt) => receipt.freshness === 'fresh')
+      .map((receipt) => `${receipt.command} -> ${receipt.status.toUpperCase()} (${receipt.head_short ?? 'local'}, ${receipt.duration_ms}ms)`)
+    : [];
 
   const verifiedInput = options.verified?.length
     ? [...existing.verified, ...options.verified]
@@ -386,8 +439,8 @@ function summarizeOutputTail(stdout: string, stderr: string): string {
 
 function checkSlug(command: string, branch: string | null): string {
   const branchPart = branch ? sanitizeBranchSlug(branch) : 'main';
-  const cmdPart = sanitizeBranchSlug(command).slice(0, 48);
-  const hash = createHash('sha256').update(command, 'utf8').digest('hex').slice(0, 6);
+  const cmdPart = slugifySegment(command, 48);
+  const hash = createHash('sha256').update(command, 'utf8').digest('hex').slice(0, 8);
   return `${branchPart}--${cmdPart}-${hash}`;
 }
 
@@ -428,7 +481,13 @@ export function runObservedCheck(
   const durationMs = Math.max(0, Date.now() - started);
   const exitCode = typeof result.status === 'number' ? result.status : 1;
   const stdout = result.stdout ?? '';
-  const stderr = result.stderr ?? (result.error ? result.error.message : '');
+  const stderr = [result.stderr ?? '', result.error ? result.error.message : ''].filter(Boolean).join('\n');
+
+  const checksDir = join(absRoot, '.osc', 'state', 'checks');
+  assertScaffoldWriteDestination(absRoot, join(checksDir, 'latest.json'), 'file');
+  mkdirSync(checksDir, { recursive: true });
+  ensureOscStateIgnored(absRoot);
+
   const gitAfter = observeGitState(absRoot);
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
@@ -451,11 +510,8 @@ export function runObservedCheck(
     output_tail: summarizeOutputTail(stdout, stderr),
   };
 
-  const checksDir = join(absRoot, '.osc', 'state', 'checks');
-  assertScaffoldWriteDestination(absRoot, join(checksDir, `${id}.json`), 'file');
-  mkdirSync(checksDir, { recursive: true });
-  ensureOscStateIgnored(absRoot);
   const receiptFile = join(checksDir, `${id}.json`);
+  assertScaffoldWriteDestination(absRoot, receiptFile, 'file');
   writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
   writeFileSync(join(checksDir, 'latest.json'), `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
 

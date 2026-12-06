@@ -994,8 +994,11 @@ export function previewCleanInit(options: CleanInitOptions): CleanInitResult {
     if (!existsSync(full)) {
       actions.push({ path: fileName, action: 'create', note: 'agent instructions file' });
     } else {
+      assertScaffoldWriteDestination(target, full, 'file');
       const text = readFileSync(full, 'utf8');
-      const hasBlock = text.includes(MANAGED_BLOCK_START) && text.includes(MANAGED_BLOCK_END);
+      const startIdx = text.indexOf(MANAGED_BLOCK_START);
+      const endIdx = text.indexOf(MANAGED_BLOCK_END);
+      const hasBlock = startIdx >= 0 && endIdx > startIdx;
       actions.push({
         path: fileName,
         action: hasBlock ? 'update-block' : 'append-block',

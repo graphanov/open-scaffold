@@ -97,10 +97,13 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(existsSync(join(target, 'CLAUDE.md'))).toBe(true);
     expect(existsSync(join(target, 'AGENTS.md'))).toBe(false);
     expect(existsSync(join(customSkillDir, 'open-scaffold', 'SKILL.md'))).toBe(true);
+    const bundledSkill = readFileSync(join(repoRoot, 'SKILL.md'), 'utf8');
+    expect(readFileSync(join(customSkillDir, 'open-scaffold', 'SKILL.md'), 'utf8')).toBe(bundledSkill);
+    expect(readFileSync(join(customSkillDir, 'open-scaffold', 'SKILL.md'), 'utf8')).toContain('name: oscd');
 
     const repoSkill = initializeCleanScaffold({ target, instructions: 'none', skill: 'repo' });
     expect(repoSkill.actions.some((a) => a.path === '.agents/skills/open-scaffold/SKILL.md')).toBe(true);
-    expect(existsSync(join(target, '.agents/skills/open-scaffold/SKILL.md'))).toBe(true);
+    expect(readFileSync(join(target, '.agents/skills/open-scaffold/SKILL.md'), 'utf8')).toBe(bundledSkill);
   });
 
   it('supports opt-in Gear 2 plans and close on a clean 3-file .osc/ repo without root MISSION.md', () => {
