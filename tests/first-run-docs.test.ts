@@ -70,7 +70,7 @@ describe('first-run documentation truth', () => {
   });
 
   it('advertises the installed-CLI guided first-run as the default adoption path', () => {
-    expect(read('README.md')).toContain('npm install --global open-scaffold@0.35.0');
+    expect(read('README.md')).toContain('npm install --global open-scaffold@0.35.1');
     expect(read('README.md')).toContain('osc first-run');
     expect(read('docs/START_HERE.md')).toContain('osc first-run');
     expect(read('LLM_QUICKSTART.md')).toContain('osc first-run --non-interactive');

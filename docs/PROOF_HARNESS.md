@@ -8,9 +8,14 @@ superiority over naked agents.
 
 ## The benchmark program (2026-06): the claim ledger
 
-Plan 163's benchmark evidence is public in the independent
-[harness-bench](https://github.com/graphanov/harness-bench) repo, pinned here to
+Plan 163's historical benchmark evidence belongs to the independent
+[harness-bench](https://github.com/graphanov/harness-bench) repository, pinned to
 commit [`7caa1e4`](https://github.com/graphanov/harness-bench/commit/7caa1e4044af642938ef391c06c43b3db09cf494).
+On 2026-10-30 the public repository URL returned 404. The owner's local checkout
+retains that commit and the saved results, but external readers cannot currently
+audit the June figures through these links. Restoring public evidence access is
+unfinished; the figures below describe historical experiments, not a fresh test
+of today's product or models.
 Method: preregistration with amendments-only changes, hidden seed/input pairs
 with pre-committed hashes, a clean-room blind second implementation proving the
 task spec unambiguous, submission-mode central scoring, per-invocation usage
@@ -36,8 +41,10 @@ pinned [`results/`](https://github.com/graphanov/harness-bench/tree/7caa1e4044af
 - **Reviewability (review-1; the core claim):** six real finished workspaces,
   each judged by a fresh reviewer with and without the record, graded
   mechanically against pre-committed keys — accuracy **94% vs 30%**, confident
-  wrong history answers **0 vs 8** (sensitivity analysis included), review cost
-  **halved** (24.9k vs 46.5k judge tokens). All three preregistered hypotheses
+  wrong history answers **0 vs 8** (sensitivity analysis included), judge output
+  tokens **24.9k vs 46.5k**. Seven of the eight wrong-history counts came from
+  one unparseable bare-arm answer. Excluding that cell pair gives 93% vs 36%
+  accuracy and zero vs one wrong-history answer. All three preregistered hypotheses
   confirmed; the pre-committed kill rule passed in the record's favor.
 - **Conditional resume value:** with substantial recoverable state, the
   runner-carried record packet re-established a fresh session's context ~3x
@@ -48,9 +55,43 @@ pinned [`results/`](https://github.com/graphanov/harness-bench/tree/7caa1e4044af
   into a correct stop carrying a 100,000-seed impossibility proof — at 67% of
   the failed arm's cost, still above naked.
 
-**Untested:** weak-model rescue (haiku tier), ambient zero-worker-cost records
-(C-ambient; review-2 in flight at the time of writing), the D-light minimal-gate
-overhead floor, human-reviewer replication, multi-agent coordination.
+### Completed replication: review-2
+
+The pinned commit also contains the completed
+[`results/review-2`](https://github.com/graphanov/harness-bench/tree/7caa1e4044af642938ef391c06c43b3db09cf494/results/review-2)
+campaign. The earlier ledger incorrectly left this work labeled in flight.
+Review-2 added nine workspaces to the original six and tested an ambient digest
+and a second judge model. Sonnet judged the nine new cells; Haiku judged all
+fifteen. Each cell used its preregistered bare/record or bare/digest pair.
+
+| Sonnet condition | Reviews | Correct fields | Accuracy |
+| --- | ---: | ---: | ---: |
+| R0: bare workspace | 9 | 29/81 | 36% |
+| R1: full record and digest | 5 | 43/45 | 96% |
+| R2: ambient digest only | 4 | 35/36 | 97% |
+
+R1 and R2 cover different designated cells. Their similar scores do not establish
+equivalence on a matched three-condition trial. The R2 workers had no scaffold
+instructions; the digest was assembled afterward, adding no record-writing
+context to those workers. Digest extraction and review still require work.
+
+Across both judges, 26 of 48 reviews failed to produce the required JSON within
+the 15-turn budget. The committed rubric counts each parse failure as wrong on
+every field. Under that rule Haiku scored 3% bare, 32% with the full record, and
+25% with the digest. It completed 1/15 bare reviews and 5/15 record/digest
+reviews. Among those five completed record/digest reviews, accuracy was 89-100%;
+that completion-segmented result is exploratory and excludes most Haiku runs.
+Reliable weak-model review remains unresolved.
+
+These results support a limited reviewability finding on saved work. They use
+agent judges, one task family, a fixed budget, and small samples. They do not
+establish human-reviewer performance, reliable cheap-model routing, or successful
+completion of new coding work after a session change. Review-3's proposed local
+judge ladder has no recorded results.
+
+**Still untested:** the D-light minimal-gate overhead floor, human-reviewer
+replication, multi-agent coordination, and the proposed judge ladder. Plan 163's
+larger original acceptance criteria remain incomplete and the plan is blocked.
 
 The sections below describe the checked-in `osc prove` fixture surface. The
 current headline fixture is the Codex 2x cold-resume comparison. The older

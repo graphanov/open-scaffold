@@ -61,7 +61,7 @@ Structured intent (optional criteria source for claims-vs-actual checks):
   osc amend <plan-slug> [--message <text>]
   osc evidence new <slug>
   osc verify [--evidence-chain]
-  osc close <plan-slug> [--message <text>]
+  osc close <plan-slug> [--message <text>] [--recover-mission]
 
 More:
   osc help --all          full surface: schemas, MCP server, compare/trace, eval
@@ -99,7 +99,7 @@ Stable core protocol:
   osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect] [--session-id <id>] [--repo <root>] [--hook-safe]
   osc capture verify <record> [--json]
   osc capture setup <claude-code|codex|all> [--write] [--dry-run] [--json]
-  osc close <plan-slug> [--message <text>]
+  osc close <plan-slug> [--message <text>] [--recover-mission]
   osc trace <plan-slug> [--json] [--include-unverified]
   osc verify [--evidence-chain [--plan <slug>] [--json] [--strict] [--online-github]]
   osc pr check <plan-slug> [--format <markdown|json>] [--online-github]
@@ -459,10 +459,14 @@ function planCommand(args: string[]): void {
 }
 
 function lifecycleCommand(kind: 'amend' | 'close', args: string[]): void {
-  if (isHelp(args)) { console.log(`Usage: osc ${kind} <plan-slug> [--message <text>]`); return; }
-  const slug = args[0] ?? die(`Usage: osc ${kind} <plan-slug> [--message <text>]`);
+  const usage = kind === 'close'
+    ? 'Usage: osc close <plan-slug> [--message <text>] [--recover-mission]'
+    : 'Usage: osc amend <plan-slug> [--message <text>]';
+  if (isHelp(args)) { console.log(usage); return; }
+  const slug = args[0] ?? die(usage);
   const message = value(args, '--message') ?? '';
-  const unknown = args.slice(1).filter((arg, index, arr) => arg !== '--message' && arr[index - 1] !== '--message');
+  const recoverMission = kind === 'close' && args.includes('--recover-mission');
+  const unknown = args.slice(1).filter((arg, index, arr) => arg !== '--message' && arr[index - 1] !== '--message' && !(kind === 'close' && arg === '--recover-mission'));
   if (unknown.length) die(`Unknown option for ${kind}: ${unknown[0]}`);
   try {
     if (kind === 'amend') {
@@ -471,8 +475,13 @@ function lifecycleCommand(kind: 'amend' | 'close', args: string[]): void {
       if (result.changelogStamped) console.log('Stamped: MISSION.md changelog');
       console.log('Next: fill in the TODO sections in the amendment, then verify and commit.');
     } else {
-      const result = closePlan(slug, process.cwd(), message);
-      if (result.alreadyDone) { console.log(`Plan ${result.slug}.md is already in done/.`); return; }
+      const result = closePlan(slug, process.cwd(), message, new Date(), { recoverMission });
+      if (result.alreadyDone) {
+        console.log(`Plan ${result.slug}.md is already in done/.`);
+        if (result.changelogStamped) console.log('Stamped: MISSION.md changelog (recovered missing close entry)');
+        else if (result.missionClosureMissing) console.log(`Note: MISSION.md has no closure entry for ${result.slug}. Inspect .osc/plans/done/${result.slug}.md and MISSION.md, then run: osc close ${result.slug} --recover-mission`);
+        return;
+      }
       console.log(`Closed: ${result.slug}`);
       console.log(`Moved to done/: ${result.movedFiles.join(', ')}`);
       if (result.changelogStamped) console.log('Stamped: MISSION.md changelog');

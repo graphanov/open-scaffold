@@ -518,3 +518,46 @@ describe('Windows helper navigation portable close', () => {
     });
   });
 });
+
+describe('shell close partial-failure diagnostic and --recover-mission recovery (#312)', () => {
+  it('reports partial close on staging fault, warns on ordinary retry, and recovers once with --recover-mission', () => {
+    withShellNavigation('active', (root, oldPath) => {
+      const before = readFileSync(join(root, 'MISSION.md'), 'utf8');
+      const hook = join(root, 'fault.sh');
+      const log = join(root, 'fault.log');
+      writeFileSync(hook, faultHook);
+      writeFileSync(log, '');
+
+      const failed = spawnSync('/bin/bash', ['close.sh', slug, '--message', 'initial attempt'], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, TMPDIR: root, BASH_ENV: hook, CLOSE_FAULT: 'temp', CLOSE_LOG: log, CLOSE_DIRECTORY: join(root, '.osc/plans'), CLOSE_MISSION: join(root, 'MISSION.md') },
+      });
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain(`partial close for ${slug}`);
+      expect(failed.stderr).toContain('--recover-mission');
+      expect(existsSync(join(root, donePath))).toBe(true);
+      expect(readFileSync(join(root, 'MISSION.md'), 'utf8')).toBe(before);
+
+      const ordinaryRetry = close(root, '--message', 'ordinary retry');
+      expect(ordinaryRetry.status, ordinaryRetry.stderr).toBe(0);
+      expect(ordinaryRetry.stdout).toContain('already in done/');
+      expect(ordinaryRetry.stdout).toContain('--recover-mission');
+      expect(readFileSync(join(root, 'MISSION.md'), 'utf8')).toBe(before);
+
+      const recovered = close(root, '--recover-mission', '--message', 'shell recovered');
+      expect(recovered.status, recovered.stderr).toBe(0);
+      expect(recovered.stdout).toContain('already in done/');
+      expect(recovered.stdout).toContain('Stamped: MISSION.md changelog (recovered missing close entry)');
+      const afterRecover = readFileSync(join(root, 'MISSION.md'), 'utf8');
+      expect(afterRecover).toContain(`- ${shellDate()}: closed ${slug} — shell recovered`);
+      expect(afterRecover).not.toContain(oldPath);
+      expect(afterRecover).toContain(`.osc/plans/done/${slug}-amendment-1.md`);
+
+      const repeatRecover = close(root, '--recover-mission', '--message', 'must not duplicate');
+      expect(repeatRecover.status, repeatRecover.stderr).toBe(0);
+      expect(repeatRecover.stdout).not.toContain('Stamped:');
+      expect(readFileSync(join(root, 'MISSION.md'), 'utf8')).toBe(afterRecover);
+    });
+  });
+});

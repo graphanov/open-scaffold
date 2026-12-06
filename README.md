@@ -46,7 +46,7 @@ Audit every receipt, zero spend: [`REPRODUCE.md`](REPRODUCE.md).
 Install the CLI once, pinned to the reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.35.0
+npm install --global open-scaffold@0.35.1
 ```
 
 Then scaffold a project folder:
@@ -61,7 +61,7 @@ Run `first-run` inside the project folder where Open Scaffold should write `AGEN
 
 `osc` provides `osc plan new`, `osc evidence new`, `osc amend`, and `osc close`. Pin the same reviewed package version whenever you reinstall or upgrade so every session runs a version you chose.
 
-If you cannot install globally, run the pinned release instead: `npx open-scaffold@0.35.0 <command>` (for example `npx open-scaffold@0.35.0 first-run`). Pin the same version for the whole session; never use an unpinned npx fetch or the mutable `latest` tag.
+If you cannot install globally, run the pinned release instead: `npx open-scaffold@0.35.1 <command>` (for example `npx open-scaffold@0.35.1 first-run`). Pin the same version for the whole session; never use an unpinned npx fetch or the mutable `latest` tag.
 
 Do one bounded piece of work, run the project's own checks, and fill the generated evidence note with actual results, remaining work, and the next action. A generated skeleton or passing structural check does not prove the work is finished. Preserve the record in git, then start the next session in the same project folder:
 

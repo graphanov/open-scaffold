@@ -41,7 +41,7 @@ const topLevelHelpCommands = [
   'osc evidence collect <slug> [--ci] [--dry-run] [--verbose]',
   'osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect] [--session-id <id>] [--repo <root>] [--hook-safe]',
   'osc capture verify <record> [--json]',
-  'osc close <plan-slug> [--message <text>]',
+  'osc close <plan-slug> [--message <text>] [--recover-mission]',
   'osc trace <plan-slug> [--json] [--include-unverified]',
   'osc verify [--evidence-chain [--plan <slug>] [--json] [--strict] [--online-github]]',
   'osc pr check <plan-slug> [--format <markdown|json>] [--online-github]',
@@ -104,7 +104,7 @@ const coreHelpCommands = [
   'osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect]',
   'osc capture verify <record> [--json]',
   'osc verify [--evidence-chain]',
-  'osc close <plan-slug> [--message <text>]',
+  'osc close <plan-slug> [--message <text>] [--recover-mission]',
   'osc help --all',
 ];
 
@@ -182,7 +182,7 @@ const cases: HelpCase[] = [
   {
     name: 'close',
     args: ['close', '--help'],
-    expected: 'Usage: osc close <plan-slug> [--message <text>]',
+    expected: 'Usage: osc close <plan-slug> [--message <text>] [--recover-mission]',
     forbidden: 'Unsafe slug',
   },
   {
