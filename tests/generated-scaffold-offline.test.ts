@@ -52,9 +52,9 @@ function unpinnedOpenScaffoldRefs(content: string): string[] {
     if (match[2] !== undefined && pinned(trim(match[2]))) continue;
     add(match);
   }
-  // Bare `npx`/`npm` invocations with no version spec at all.
+  // Bare `npx`/`npm` invocations with no version spec at all (including flags and `--` separators).
   const bare =
-    /\b(?:npx(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+(?:i|install)\s+(?:-g|--global)\s+open-scaffold(?!@)|npm\s+exec\s+open-scaffold(?!@))/gi;
+    /\b(?:npx(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+(?:i|install)(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@)|npm\s+exec(?:\s+-{1,2}[^\s]*)*\s+open-scaffold(?!@))/gi;
   for (const match of content.matchAll(bare)) add(match);
 
   return found.sort((a, b) => a.index - b.index).map((entry) => entry.text);
@@ -84,6 +84,7 @@ describe('generated scaffold is offline-clean (#324)', () => {
       `npx open-scaffold@${PINNED_VERSION} handoff`,
       'npm install -g "open-scaffold@${OPEN_SCAFFOLD_VERSION}"',
       `npx --package=open-scaffold@${PINNED_VERSION} -- osc`,
+      `npm exec -- open-scaffold@${PINNED_VERSION} handoff`,
     ];
     for (const line of allowed) expect(unpinnedOpenScaffoldRefs(line), line).toEqual([]);
     expect(
@@ -98,6 +99,8 @@ describe('generated scaffold is offline-clean (#324)', () => {
           'npx --package=open-scaffold -- osc',
           'npx --package=open-scaffold@0.35.x -- osc',
           'npm exec open-scaffold',
+          'npm exec -- open-scaffold',
+          'npm exec --yes -- open-scaffold',
         ].join('\n'),
       ),
     ).toEqual([
@@ -110,6 +113,8 @@ describe('generated scaffold is offline-clean (#324)', () => {
       '--package=open-scaffold',
       '--package=open-scaffold@0.35.x',
       'npm exec open-scaffold',
+      'npm exec -- open-scaffold',
+      'npm exec --yes -- open-scaffold',
     ]);
   });
 
