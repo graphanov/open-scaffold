@@ -437,10 +437,14 @@ function deriveNextAction(input: {
     const staleChecks = input.observedChecks.filter((item) => item.freshness === 'stale');
     if (staleChecks.length > 0) {
       const stale = staleChecks[0];
+      const quoteArg = (value: string) => (/^[A-Za-z0-9_./:@=+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
       const cwdHint = stale.cwd && stale.cwd !== '.' ? ` (in ${stale.cwd})` : '';
-      const rerun = stale.cwd && stale.cwd !== '.'
-        ? `(cd ${stale.cwd} && ${command} check -- ${stale.command})`
+      const checkCmd = stale.argv?.length
+        ? `${command} check -- ${stale.argv.map(quoteArg).join(' ')}`
         : `${command} check -- ${stale.command}`;
+      const rerun = stale.cwd && stale.cwd !== '.'
+        ? `(cd ${quoteArg(stale.cwd)} && ${checkCmd})`
+        : checkCmd;
       return nextAction(
         `Re-run stale verification check (${stale.command}${cwdHint}: ${stale.stale_reason ?? 'code changed'}) before handing off.`,
         rerun,

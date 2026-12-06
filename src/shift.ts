@@ -182,6 +182,13 @@ export function observeGitState(root: string): ObservedGitState {
       working_tree_fingerprint: null,
     };
   }
+  const gitTopLevel = runGit(root, ['rev-parse', '--show-toplevel'])?.trim() || root;
+  const realGitRoot = (() => { try { return realpathSync(gitTopLevel); } catch { return resolve(gitTopLevel); } })();
+  const realOscState = (() => {
+    const absRoot = resolve(root);
+    const realRoot = (() => { try { return realpathSync(absRoot); } catch { return absRoot; } })();
+    return relative(realGitRoot, join(realRoot, '.osc', 'state')).replace(/\\/g, '/').replace(/\/+$/, '');
+  })();
   const branchRaw = runGit(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])?.trim() ?? null;
   const branch = branchRaw || null;
   const headSha = runGit(root, ['rev-parse', '--verify', 'HEAD'])?.trim() || null;
@@ -190,7 +197,10 @@ export function observeGitState(root: string): ObservedGitState {
   const headSubject = headSubjectRaw ? redactPacketText(headSubjectRaw, 120) : null;
   const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all', '-z']) ?? '';
   const trackedEntries = parsePorcelainZ(statusPorcelain).filter(
-    (entry) => entry.path !== '.osc/state' && !entry.path.startsWith('.osc/state/'),
+    (entry) =>
+      entry.path !== '.osc/state' &&
+      !entry.path.startsWith('.osc/state/') &&
+      (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
   );
   const dirtyFiles = trackedEntries
     .slice(0, 20)
@@ -203,7 +213,7 @@ export function observeGitState(root: string): ObservedGitState {
   );
   const untrackedFingerprints = trackedEntries
     .filter((entry) => entry.xy === '??')
-    .map((entry) => hashUntrackedPath(root, entry.path));
+    .map((entry) => hashUntrackedPath(realGitRoot, entry.path));
   const fingerprintInput = [
     headSha ?? 'no-head',
     ...statusFingerprintLines,
@@ -441,11 +451,11 @@ function summarizeOutputTail(stdout: string, stderr: string): string {
   return `…${redacted.slice(-(MAX_CHECK_TAIL_CHARS - 1)).trimStart()}`;
 }
 
-function checkSlug(command: string, branch: string | null, relCwd: string): string {
+function checkSlug(command: string, argv: string[], branch: string | null, relCwd: string): string {
   const branchPart = branch ? sanitizeBranchSlug(branch) : 'main';
   const cwdPart = relCwd !== '.' ? `${slugifySegment(relCwd, 24)}-` : '';
   const cmdPart = slugifySegment(command, 40);
-  const hash = createHash('sha256').update(`${relCwd}\0${command}`, 'utf8').digest('hex').slice(0, 8);
+  const hash = createHash('sha256').update(`${relCwd}\0${argv.join('\0')}`, 'utf8').digest('hex').slice(0, 8);
   return `${branchPart}--${cwdPart}${cmdPart}-${hash}`;
 }
 
@@ -507,7 +517,7 @@ export function runObservedCheck(
   const gitAfter = observeGitState(absRoot);
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
-  const id = checkSlug(commandDisplay, gitAfter.branch, relCwd);
+  const id = checkSlug(commandDisplay, commandArgs, gitAfter.branch, relCwd);
 
   const receipt: CheckReceipt = {
     schema: CHECK_RECEIPT_SCHEMA,

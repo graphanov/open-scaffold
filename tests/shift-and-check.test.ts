@@ -232,4 +232,37 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(resumed.packet).toContain('in packages/pkg-a');
     expect(resumed.packet).toContain('in packages/pkg-b');
   });
+
+  it('resolves untracked files against git worktree root when scaffold lives in a subdirectory and shell-quotes stale rerun commands', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'osc-nested-scaffold-'));
+    tempRoots.push(repo);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: repo, stdio: 'ignore' });
+    const pkgDir = join(repo, 'pkg');
+    const spacedSubdir = join(pkgDir, 'sub dir');
+    mkdirSync(spacedSubdir, { recursive: true });
+    initializeCleanScaffold({ target: pkgDir, instructions: 'none', skill: 'none' });
+    writeFileSync(join(pkgDir, 'base.ts'), 'export const base = 1;\n', 'utf8');
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init nested scaffold'], { cwd: repo, stdio: 'ignore' });
+
+    const untrackedInPkg = join(pkgDir, 'new.ts');
+    writeFileSync(untrackedInPkg, 'export const v = 1;\n', 'utf8');
+
+    const run = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log(1)'], {
+      cwd: spacedSubdir,
+      encoding: 'utf8',
+    });
+    expect(run.status, run.stderr).toBe(0);
+    expect(evaluateCheckReceipts(pkgDir)[0]?.freshness).toBe('fresh');
+
+    // Editing the untracked file inside the nested scaffold must flip the receipt STALE.
+    writeFileSync(untrackedInPkg, 'export const v = 2;\n', 'utf8');
+    const resumed = compileResume(pkgDir);
+    expect(resumed.summary.observed_checks?.[0]?.freshness).toBe('stale');
+    // Stale rerun command must shell-quote both the spaced working directory and arguments with metacharacters.
+    expect(resumed.summary.next_commands[0]).toContain("cd 'sub dir'");
+    expect(resumed.summary.next_commands[0]).toContain("'console.log(1)'");
+  });
 });
