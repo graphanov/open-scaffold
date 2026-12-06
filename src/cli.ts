@@ -17,7 +17,7 @@ import { analyzeFeedback, recordFeedback } from './feedback.js';
 import { askInteractiveFirstRun, formatFirstRunIntro, formatFirstRunPrewrite, formatFirstRunResult, previewFirstRun, previewFirstRunTarget, resolveFirstRunRenderMode, runFirstRun, type FirstRunTargetPreview } from './first-run.js';
 import { runBenchSuite, runHandoffLab } from './bench.js';
 import { CAPTURE_SETUP_TARGETS, isCaptureSetupTarget, renderCaptureSetupText, runCaptureSetup, type CaptureSetupTarget } from './capture-setup.js';
-import { askInteractiveCleanInit, CLEAN_INSTRUCTION_CHOICES, CLEAN_SKILL_CHOICES, initializeCleanScaffold, initializeScaffold, scaffoldTiers, type CleanInstructionChoice, type CleanSkillChoice, type ScaffoldTier } from './init.js';
+import { askInteractiveCleanInit, CLEAN_INSTRUCTION_CHOICES, CLEAN_SKILL_CHOICES, initializeCleanScaffold, initializeScaffold, previewScaffoldInitialization, scaffoldTiers, type CleanInstructionChoice, type CleanSkillChoice, type ScaffoldTier } from './init.js';
 import { readShiftHandover, renderShiftHandoverMarkdown, runObservedCheck, writeShiftHandover } from './shift.js';
 import { runMcpCommand } from './mcp-server.js';
 import { scanPublicFilesForSecrets } from './redaction.js';
@@ -182,25 +182,26 @@ function positional(args: string[], valueFlags: string[]): string[] {
   return out;
 }
 
-function validateOptions(args: string[], valueFlags: string[], booleanFlags: string[], context: string): void {
+function validateOptions(args: string[], valueFlags: string[], booleanFlags: string[], context: string, usageText?: string): void {
   const valueSet = new Set(valueFlags);
   const booleanSet = new Set(booleanFlags);
+  const fail = (message: string): never => die(usageText ? `${message}\n${usageText}` : message, 2);
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (!arg.startsWith('--')) continue;
     const [flag, inlineValue] = arg.split('=', 2);
     if (valueSet.has(flag)) {
       if (arg.includes('=')) {
-        if (!inlineValue) die(`Missing value for ${flag}`, 2);
+        if (!inlineValue) fail(`Missing value for ${flag}`);
         continue;
       }
       const next = args[i + 1];
-      if (!next || next.startsWith('--')) die(`Missing value for ${flag}`, 2);
+      if (!next || next.startsWith('--')) fail(`Missing value for ${flag}`);
       i += 1;
       continue;
     }
     if (booleanSet.has(flag) && !arg.includes('=')) continue;
-    die(`Unknown option for ${context}: ${flag}`, 2);
+    fail(`Unknown option for ${context}: ${flag}`);
   }
 }
 
@@ -369,31 +370,52 @@ function artifactsCommand(mode: ArtifactMode, args: string[]): void {
 async function initCommand(args: string[]): Promise<void> {
   const initUsage = [
     'Usage: osc init [--target <dir>] [--instructions agents|claude|none] [--skill user|repo|none] [--skill-dir <dir>] [--dry-run] [--non-interactive]',
-    '  osc init --tier <min|standard|max> --target <dir> [--force]',
-    '  osc init --from-existing --tier min --target <dir> [--force]',
-    '  osc init --min|--standard|--max --target <dir> [--force]',
+    '  osc init --tier <min|standard|max> --target <dir> [--force] [--dry-run]',
+    '  osc init --from-existing --tier min --target <dir> [--force] [--dry-run]',
+    '  osc init --min|--standard|--max --target <dir> [--force] [--dry-run]',
   ].join('\n');
   if (isHelp(args)) { console.log(initUsage); return; }
-  const valueFlags = new Set(['--tier', '--target', '--instructions', '--skill', '--skill-dir']);
-  const boolFlags = new Set(['--force', '--from-existing', '--min', '--standard', '--max', '--dry-run', '--non-interactive', '--yes']);
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (valueFlags.has(arg)) { i += 1; continue; }
-    if (boolFlags.has(arg)) continue;
-    if (arg.startsWith('--')) { console.error(`Unknown option for init: ${arg}`); console.error(initUsage); process.exit(2); }
-  }
-  const legacyMode = has(args, '--tier') || has(args, '--min') || has(args, '--standard') || has(args, '--max') || has(args, '--from-existing') || has(args, '--force');
+  validateOptions(
+    args,
+    ['--tier', '--target', '--instructions', '--skill', '--skill-dir'],
+    ['--force', '--from-existing', '--min', '--standard', '--max', '--dry-run', '--non-interactive', '--yes'],
+    'init',
+    initUsage,
+  );
+  const tierArg = value(args, '--tier');
+  const instructionsArg = value(args, '--instructions');
+  const skillArg = value(args, '--skill');
+  const skillDir = value(args, '--skill-dir');
+  const legacyMode = tierArg !== undefined || has(args, '--min') || has(args, '--standard') || has(args, '--max') || has(args, '--from-existing') || has(args, '--force');
   if (legacyMode) {
-    const tierRaw = value(args, '--tier') ?? (has(args, '--min') ? 'min' : has(args, '--standard') ? 'standard' : has(args, '--max') ? 'max' : undefined);
+    if (instructionsArg !== undefined || skillArg !== undefined || skillDir !== undefined) {
+      die('Clean init options (--instructions, --skill, --skill-dir) cannot be combined with legacy --tier/--from-existing/--force init.', 2);
+    }
+    const tierRaw = tierArg ?? (has(args, '--min') ? 'min' : has(args, '--standard') ? 'standard' : has(args, '--max') ? 'max' : undefined);
     const tier = choice(tierRaw ?? die('Missing --tier'), scaffoldTiers, '--tier') as ScaffoldTier;
-    const result = initializeScaffold({ tier, target: requireValue(args, '--target'), force: has(args, '--force'), fromExisting: has(args, '--from-existing') });
+    const legacyTarget = requireValue(args, '--target');
+    const force = has(args, '--force');
+    const fromExisting = has(args, '--from-existing');
+    if (has(args, '--dry-run')) {
+      const preview = previewScaffoldInitialization({ tier, target: legacyTarget, force, fromExisting });
+      const lines = [
+        `Dry-run: legacy ${preview.tier} Open Scaffold init in ${preview.target}`,
+        ...preview.filesToCreate.map((file) => {
+          const isConflict = preview.conflicts.includes(file) || (file.startsWith('.osc/') && preview.conflicts.includes('.osc'));
+          return `  [${isConflict ? (force ? 'overwrite' : 'conflict') : 'create'}] ${file}`;
+        }),
+      ];
+      if (preview.conflicts.length > 0 && !force) {
+        lines.push(`Conflicts (would refuse without --force): ${preview.conflicts.join(', ')}`);
+      }
+      console.log(lines.join('\n'));
+      return;
+    }
+    const result = initializeScaffold({ tier, target: legacyTarget, force, fromExisting });
     console.log(result.summary);
     return;
   }
   const target = value(args, '--target') ?? process.cwd();
-  const instructionsArg = value(args, '--instructions');
-  const skillArg = value(args, '--skill');
-  const skillDir = value(args, '--skill-dir');
   const nonInteractive = has(args, '--non-interactive') || has(args, '--yes') || !process.stdin.isTTY || !process.stdout.isTTY;
   let instructions: CleanInstructionChoice = instructionsArg ? choice(instructionsArg, CLEAN_INSTRUCTION_CHOICES, '--instructions') : 'none';
   let skill: CleanSkillChoice = skillArg ? choice(skillArg, CLEAN_SKILL_CHOICES, '--skill') : 'none';

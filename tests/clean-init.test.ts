@@ -120,4 +120,24 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(existsSync(join(target, 'MISSION.md'))).toBe(false);
     expect(readFileSync(join(target, '.osc/CHANGELOG.md'), 'utf8')).toContain('closed 001-multi-shift — shipped cleanly');
   });
+
+  it('honors --dry-run on legacy --tier init without writing or overwriting files and rejects mixed clean/legacy flags', () => {
+    const emptyTarget = tempDir('osc-legacy-dry-empty-');
+    const dryRes = spawnSync(tsx, [cli, 'init', '--tier', 'min', '--target', emptyTarget, '--dry-run'], { encoding: 'utf8' });
+    expect(dryRes.status, dryRes.stderr).toBe(0);
+    expect(dryRes.stdout).toContain('Dry-run: legacy min Open Scaffold init');
+    expect(listFiles(emptyTarget)).toEqual([]);
+
+    const existingTarget = tempDir('osc-legacy-dry-existing-');
+    writeFileSync(join(existingTarget, 'MISSION.md'), '# Original Mission\n', 'utf8');
+    const forceDry = spawnSync(tsx, [cli, 'init', '--tier=min', '--target', existingTarget, '--force', '--dry-run'], { encoding: 'utf8' });
+    expect(forceDry.status, forceDry.stderr).toBe(0);
+    expect(forceDry.stdout).toContain('[overwrite] MISSION.md');
+    expect(readFileSync(join(existingTarget, 'MISSION.md'), 'utf8')).toBe('# Original Mission\n');
+    expect(existsSync(join(existingTarget, '.osc'))).toBe(false);
+
+    const mixed = spawnSync(tsx, [cli, 'init', '--tier', 'min', '--target', emptyTarget, '--instructions', 'agents'], { encoding: 'utf8' });
+    expect(mixed.status).toBe(2);
+    expect(mixed.stderr).toContain('cannot be combined');
+  });
 });
