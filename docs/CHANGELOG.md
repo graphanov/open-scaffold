@@ -4,9 +4,9 @@ This is a curated human-readable changelog. It compresses the detailed `MISSION.
 
 For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
 
-## v0.35.1 — Security hardening and close-recovery release (candidate)
+## v0.35.1 — Security hardening and close-recovery release
 
-Status: prepared release candidate in source; npm publication and GitHub Release `v0.35.1` remain pending explicit owner publication gates (observed live npm `latest` remains `0.35.0` until published).
+Status: published to [npm as `open-scaffold@0.35.1`](https://www.npmjs.com/package/open-scaffold/v/0.35.1), with `latest` pointing to `0.35.1`, and [GitHub Release `v0.35.1`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.1) from merged commit `aeb3572f60b669d9db5da8dcd6a24751d63baab7` ([trusted publishing run 47703828892](https://github.com/graphanov/open-scaffold/actions/runs/47703828892), transparency log `4284140975`).
 
 Highlights:
 

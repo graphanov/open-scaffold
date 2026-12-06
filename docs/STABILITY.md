@@ -18,7 +18,7 @@ Everything Open Scaffold does not claim, in one place:
 ## Release status
 
 - Current cadence: pre-1.0 hardening on the `v0.35.x` line.
-- Observed publication: [npm `open-scaffold@0.35.0`](https://www.npmjs.com/package/open-scaffold/v/0.35.0), with npm `latest` pointing to `0.35.0`, and [GitHub Release `v0.35.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.0) from commit `678d6cf36b6876889b43adbbc50af34fe142fa7a`. [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/37537279815) used that same source; [plan 182 evidence](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md) records provenance and the fresh npm-only lifecycle smoke.
+- Observed publication: [npm `open-scaffold@0.35.1`](https://www.npmjs.com/package/open-scaffold/v/0.35.1), with npm `latest` pointing to `0.35.1`, and [GitHub Release `v0.35.1`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.1) from commit `aeb3572f60b669d9db5da8dcd6a24751d63baab7`. [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/47703828892) used that same source (transparency log `4284140975`). Earlier `0.35.0` publication evidence remains in [plan 182](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md).
 - Historical note: `v1.0.x` exists as a previously published launch line (most recent tag: `v1.0.5`) and remains immutable package/release history.
 - Current repository package version: check `package.json`.
 - Live npm package truth: check `npm view open-scaffold version dist-tags --json`.
