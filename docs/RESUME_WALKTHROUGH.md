@@ -10,7 +10,7 @@ You open a repo you have not touched in a week. There is no chat context. The ag
 
 ## One command
 
-Install the CLI once (global, pinned: `npm install --global open-scaffold@0.35.0`; or prefix with `npx open-scaffold@0.35.0`), then from the fixture:
+Install the CLI once (global, pinned: `npm install --global open-scaffold@0.35.1`; or prefix with `npx open-scaffold@0.35.1`), then from the fixture:
 
 ```bash
 cd examples/resume-demo

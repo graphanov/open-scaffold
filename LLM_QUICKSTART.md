@@ -23,10 +23,10 @@ For non-interactive coding-agent shells, also collect three first-run answers be
 
 ## Step 2 — Create the first work record
 
-First install the `osc` CLI, pinned to the reviewed release (or prefix each command with `npx open-scaffold@0.35.0` if you cannot install globally):
+First install the `osc` CLI, pinned to the reviewed release (or prefix each command with `npx open-scaffold@0.35.1` if you cannot install globally):
 
 ```bash
-npm install --global open-scaffold@0.35.0
+npm install --global open-scaffold@0.35.1
 ```
 
 Then run the guided first action in the target repo. In coding-agent shells, prefer the non-interactive form so the command does not wait for a TTY prompt:
@@ -69,7 +69,7 @@ Use this only when developing Open Scaffold itself or when npm is unavailable. B
 ```bash
 TARGET_REPO=/path/to/your/project
 OSC_SOURCE=/tmp/open-scaffold-source
-git clone --branch v0.35.0 --depth 1 https://github.com/graphanov/open-scaffold "$OSC_SOURCE"
+git clone --branch v0.35.1 --depth 1 https://github.com/graphanov/open-scaffold "$OSC_SOURCE"
 cd "$OSC_SOURCE"
 npm install
 npm run build

@@ -52,6 +52,9 @@ Historical entries below preserve the wording used at the time, including supers
 One-line dated entries for every scope pivot. Format: `YYYY-MM-DD: <one-line pivot description + link to amendment file if applicable>`. Append entries in chronological order. Never rewrite history here.
 
 <!-- append YYYY-MM-DD entries below this line -->
+- 2026-12-06: closed 214-cleanup-detach-lomein-close-recovery-0351 — Detached John Lomein, fixed #312 close recovery, salvaged honesty/test updates, and prepared 0.35.1 security release candidate
+- 2026-12-06: closed 184-john-six-day-maintainer — Retired: John Lomein permanently detached from Open Scaffold
+- 2026-12-06: Permanently detach John Lomein from Open Scaffold and retire the expired October trial — see .osc/plans/done/184-john-six-day-maintainer-amendment-1.md
 - 2026-11-27: Guard the --package= option form per follow-up review — see .osc/plans/done/324-unpinned-npx-supply-chain-amendment-2.md
 - 2026-11-27: Tighten the generated-scaffold version guard per upstream review: accept only the exact pinned version — see .osc/plans/done/324-unpinned-npx-supply-chain-amendment-1.md
 - 2026-11-12: closed 213-november-bot-follow-up — Reconciled the October work records, verified the Node 20 dependency candidates and fixed the hostname check on PR #327.

@@ -66,6 +66,8 @@ export interface ClosedPlanResult {
   movedFiles: string[];
   changelogStamped: boolean;
   alreadyDone: boolean;
+  missionClosureMissing?: boolean;
+  recoveredMission?: boolean;
 }
 
 export interface MovedPlanResult {
@@ -573,7 +575,31 @@ export function createPlanAmendment(slug: string, start = process.cwd(), message
   return { root, path, relativePath, slug: safeSlug, parentPath: parent.path, amendmentNumber, changelogStamped };
 }
 
-export function closePlan(slug: string, start = process.cwd(), message = '', date = new Date()): ClosedPlanResult {
+function missionHasClosureEntry(mission: string, slug: string): boolean {
+  const pattern = new RegExp(`^- \\d{4}-\\d{2}-\\d{2}: closed ${escapeRegex(slug)}(?=$|[\\s—–])`);
+  let fence: FenceState | null = null;
+  for (const rawLine of mission.split(/\r?\n/)) {
+    const wasFenced = fence;
+    if (fence && fenceClose(rawLine, fence)) fence = null;
+    else if (!fence) fence = fenceOpen(rawLine);
+    if (!wasFenced && !fence && pattern.test(rawLine)) return true;
+  }
+  return false;
+}
+
+function donePlanRegularFiles(doneDir: string, slug: string): string[] {
+  const amendmentPattern = new RegExp(`^${escapeRegex(slug)}-amendment-\\d+\\.md$`);
+  return [`${slug}.md`, ...readdirSync(doneDir).filter((file) => amendmentPattern.test(file)).sort()]
+    .filter((file) => isRealFile(join(doneDir, file)));
+}
+
+export function closePlan(
+  slug: string,
+  start = process.cwd(),
+  message = '',
+  date = new Date(),
+  options: { recoverMission?: boolean } = {},
+): ClosedPlanResult {
   const safeSlug = normalizeLifecyclePlanSlug(slug);
   const root = requireScaffoldRoot(start);
   const parent = findPlanBySlug(root, safeSlug, ['active', 'backlog', 'blocked', 'root', 'done']);
@@ -582,9 +608,26 @@ export function closePlan(slug: string, start = process.cwd(), message = '', dat
   }
   const originalParentText = readText(parent.path);
   const updatedParentText = closedPlanStatus(originalParentText);
+  const details = message.trim() ? ` — ${message.trim()}` : '';
+  const changelogLine = `${formatLocalDate(date)}: closed ${safeSlug}${details}`;
   if (parent.stage === 'done') {
     if (updatedParentText !== originalParentText) writeFileSync(parent.path, updatedParentText, 'utf8');
-    return { root, slug: safeSlug, fromStage: 'done', movedFiles: [], changelogStamped: false, alreadyDone: true };
+    if (options.recoverMission) {
+      const { mission } = assertMissionReady(root);
+      if (missionHasClosureEntry(mission, safeSlug)) {
+        return { root, slug: safeSlug, fromStage: 'done', movedFiles: [], changelogStamped: false, alreadyDone: true, recoveredMission: false };
+      }
+      const changelogStamped = stampMissionChangelog(root, changelogLine, undefined, donePlanRegularFiles(parent.dir, safeSlug));
+      return { root, slug: safeSlug, fromStage: 'done', movedFiles: [], changelogStamped, alreadyDone: true, recoveredMission: changelogStamped };
+    }
+    let missionClosureMissing = false;
+    try {
+      const { mission } = assertMissionReady(root);
+      missionClosureMissing = !missionHasClosureEntry(mission, safeSlug);
+    } catch {
+      missionClosureMissing = false;
+    }
+    return { root, slug: safeSlug, fromStage: 'done', movedFiles: [], changelogStamped: false, alreadyDone: true, missionClosureMissing };
   }
 
   const doneDir = join(root, OSC_NAMESPACE, 'plans', 'done');
@@ -595,10 +638,16 @@ export function closePlan(slug: string, start = process.cwd(), message = '', dat
     renameSync(join(parent.dir, file), join(doneDir, file));
   }
   if (updatedParentText !== originalParentText) writeFileSync(join(doneDir, `${safeSlug}.md`), updatedParentText, 'utf8');
-  const details = message.trim() ? ` — ${message.trim()}` : '';
-  const changelogLine = `${formatLocalDate(date)}: closed ${safeSlug}${details}`;
-  const changelogStamped = stampMissionChangelog(root, changelogLine, undefined, filesToMove.filter((file) => isRealFile(join(doneDir, file))));
-  return { root, slug: safeSlug, fromStage: parent.stage, movedFiles: filesToMove, changelogStamped, alreadyDone: false };
+  try {
+    const changelogStamped = stampMissionChangelog(root, changelogLine, undefined, filesToMove.filter((file) => isRealFile(join(doneDir, file))));
+    return { root, slug: safeSlug, fromStage: parent.stage, movedFiles: filesToMove, changelogStamped, alreadyDone: false };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Partial close for ${safeSlug}: moved ${filesToMove.join(', ')} to .osc/plans/done/ but failed to stamp MISSION.md (${detail}). `
+      + `Inspect .osc/plans/done/${safeSlug}.md and MISSION.md, restore write access, and run \`osc close ${safeSlug} --recover-mission\` to finish the changelog stamp.`,
+    );
+  }
 }
 
 export interface ParsedMarkdownSection {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -482,5 +482,58 @@ describe('Windows helper navigation portable close', () => {
       expect(readFileSync(join(root, 'MISSION.md'), 'utf8')).toBe(`${repaired.trimEnd()}\n\n- ${today()}: closed ${navigationSlug}\n`);
       expect(readFileSync(join(root, literal), 'utf8')).toBe('Literal POSIX filename.\n');
     });
+  });
+});
+
+describe('close recovery when MISSION.md write fails after moving plans (#312)', () => {
+  it('reports partial close on MISSION.md EACCES, warns on ordinary retry, and recovers idempotently with --recover-mission', () => {
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) return;
+    const target = initializedScaffold();
+    const missionPath = join(target, 'MISSION.md');
+    try {
+      fillPlan(target);
+      execFileSync(tsx, [cli, 'amend', '001-first-task', '--message', 'Scope refined'], { cwd: target, encoding: 'utf8' });
+      // Include a longer prefix-sharing slug closure entry to prove exact slug matching.
+      writeFileSync(
+        missionPath,
+        readFileSync(missionPath, 'utf8').replace(
+          '<!-- append YYYY-MM-DD entries below this line -->\n',
+          '<!-- append YYYY-MM-DD entries below this line -->\n- 2026-10-08: closed 001-first-task-extra — longer sibling slug\n',
+        ),
+        'utf8',
+      );
+      const beforeMission = readFileSync(missionPath, 'utf8');
+      chmodSync(missionPath, 0o444);
+
+      const failed = spawnSync(tsx, [cli, 'close', '001-first-task', '--message', 'initial attempt'], { cwd: target, encoding: 'utf8' });
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain('Partial close for 001-first-task');
+      expect(failed.stderr).toContain('--recover-mission');
+      expect(existsSync(join(target, '.osc/plans/done/001-first-task.md'))).toBe(true);
+      expect(existsSync(join(target, '.osc/plans/done/001-first-task-amendment-1.md'))).toBe(true);
+      expect(existsSync(join(target, '.osc/plans/active/001-first-task.md'))).toBe(false);
+      expect(readFileSync(missionPath, 'utf8')).toBe(beforeMission);
+
+      chmodSync(missionPath, 0o644);
+      const ordinaryRetry = execFileSync(tsx, [cli, 'close', '001-first-task', '--message', 'ordinary retry'], { cwd: target, encoding: 'utf8' });
+      expect(ordinaryRetry).toContain('already in done/');
+      expect(ordinaryRetry).toContain('--recover-mission');
+      expect(readFileSync(missionPath, 'utf8')).toBe(beforeMission);
+
+      const recovered = execFileSync(tsx, [cli, 'close', '001-first-task', '--recover-mission', '--message', 'recovered closure'], { cwd: target, encoding: 'utf8' });
+      expect(recovered).toContain('already in done/');
+      expect(recovered).toContain('Stamped: MISSION.md changelog (recovered missing close entry)');
+      const afterRecover = readFileSync(missionPath, 'utf8');
+      expect(afterRecover).toMatch(/\d{4}-\d{2}-\d{2}: closed 001-first-task — recovered closure/);
+      expect(afterRecover).toContain('Scope refined — see .osc/plans/done/001-first-task-amendment-1.md');
+
+      const repeatRecover = execFileSync(tsx, [cli, 'close', '001-first-task', '--recover-mission', '--message', 'must not duplicate'], { cwd: target, encoding: 'utf8' });
+      expect(repeatRecover).toContain('already in done/');
+      expect(repeatRecover).not.toContain('Stamped:');
+      expect(readFileSync(missionPath, 'utf8')).toBe(afterRecover);
+    } finally {
+      try { chmodSync(missionPath, 0o644); } catch {}
+      rmSync(target, { recursive: true, force: true });
+    }
   });
 });

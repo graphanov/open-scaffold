@@ -4,6 +4,20 @@ This is a curated human-readable changelog. It compresses the detailed `MISSION.
 
 For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
 
+## v0.35.1 — Security hardening and close-recovery release (candidate)
+
+Status: prepared release candidate in source; npm publication and GitHub Release `v0.35.1` remain pending explicit owner publication gates (observed live npm `latest` remains `0.35.0` until published).
+
+Highlights:
+
+- Removes unpinned `npx open-scaffold@latest` guidance from generated downstream scaffolds, templates, docs, MCP config examples, and handoff next-actions, switching to bare `osc` with an explicit pinned `0.35.1` fallback (#324, PR #327).
+- Hardens generated surfaces: enforces `https` (or loopback `http`) for reviewer/cockpit endpoints, stops echoing rejected webhook URLs in errors, marks imported remote GitHub/judge text untrusted, refuses `npx`-cache hook paths in capture setup, and pins the devcontainer base image digest and CLI version (#324, PR #327).
+- Adds a regression test suite verifying generated scaffolds across all tiers contain no unpinned `npx`/`npm exec`/`npm install` specs or live external URLs (#324, PR #327).
+- Adds partial-close diagnostic errors, missing-closure detection notices, and an idempotent `--recover-mission` recovery route across both `osc close` and `./close.sh` when `MISSION.md` cannot be stamped after plan files move to `done/` (#312).
+- Preserves complete evidence-chain JSON through CLI pipes (#322), aligns first-run `Verification` headings (#321), refuses linked record destinations before writes (#319), fixes MCP read-tool output schemas (#306), and hardens trace plan identity and handoff evidence reuse (#302–#307).
+- Keeps Node 20.19+ compatibility across refreshed devDependencies (`vitest` 4.1.12, `@types/node` 26.6.11) and splits major Dependabot updates (#326, #329, #330).
+- Permanently detaches the expired John Lomein maintenance experiment from live surfaces and updates `REPRODUCE.md` / `docs/PROOF_HARNESS.md` to record the external `harness-bench` 404 and completed `review-2` figures honestly.
+
 ## v0.35.0 — Reliable setup and task handoffs
 
 Status: published to [npm as `open-scaffold@0.35.0`](https://www.npmjs.com/package/open-scaffold/v/0.35.0), with `latest` pointing to `0.35.0`, after owner-approved merge of [PR #283](https://github.com/graphanov/open-scaffold/pull/283). [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/37537279815) and [GitHub Release `v0.35.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.0) use the approved merged commit `678d6cf36b6876889b43adbbc50af34fe142fa7a`. [Publication evidence](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md) records the package provenance and fresh npm-only first-session-to-session smoke.
