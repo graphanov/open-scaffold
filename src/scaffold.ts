@@ -576,7 +576,7 @@ export function createPlanAmendment(slug: string, start = process.cwd(), message
 }
 
 function missionHasClosureEntry(mission: string, slug: string): boolean {
-  const pattern = new RegExp(`^- \\d{4}-\\d{2}-\\d{2}: closed ${escapeRegex(slug)}(?=$|[\\s—–-])`);
+  const pattern = new RegExp(`^- \\d{4}-\\d{2}-\\d{2}: closed ${escapeRegex(slug)}(?=$|[\\s—–])`);
   let fence: FenceState | null = null;
   for (const rawLine of mission.split(/\r?\n/)) {
     const wasFenced = fence;

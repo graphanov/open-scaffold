@@ -522,7 +522,17 @@ describe('Windows helper navigation portable close', () => {
 describe('shell close partial-failure diagnostic and --recover-mission recovery (#312)', () => {
   it('reports partial close on staging fault, warns on ordinary retry, and recovers once with --recover-mission', () => {
     withShellNavigation('active', (root, oldPath) => {
-      const before = readFileSync(join(root, 'MISSION.md'), 'utf8');
+      // Include a longer prefix-sharing slug closure entry to prove exact slug matching.
+      const missionFile = join(root, 'MISSION.md');
+      writeFileSync(
+        missionFile,
+        readFileSync(missionFile, 'utf8').replace(
+          `${anchor}\n`,
+          `${anchor}\n- 2026-10-08: closed ${slug}-extra — longer sibling slug\n`,
+        ),
+        'utf8',
+      );
+      const before = readFileSync(missionFile, 'utf8');
       const hook = join(root, 'fault.sh');
       const log = join(root, 'fault.log');
       writeFileSync(hook, faultHook);

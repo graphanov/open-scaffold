@@ -43,7 +43,7 @@ mission_has_closure_entry() {
         if (rest == slug) { found = 1; exit 0 }
         if (index(rest, slug) == 1) {
           sep = substr(rest, length(slug) + 1)
-          if (sep ~ /^([ \t-]|—|–)/) { found = 1; exit 0 }
+          if (sep ~ /^([ \t]|—|–)/) { found = 1; exit 0 }
         }
       }
     }

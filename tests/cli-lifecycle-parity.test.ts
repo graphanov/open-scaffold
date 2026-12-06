@@ -493,6 +493,15 @@ describe('close recovery when MISSION.md write fails after moving plans (#312)',
     try {
       fillPlan(target);
       execFileSync(tsx, [cli, 'amend', '001-first-task', '--message', 'Scope refined'], { cwd: target, encoding: 'utf8' });
+      // Include a longer prefix-sharing slug closure entry to prove exact slug matching.
+      writeFileSync(
+        missionPath,
+        readFileSync(missionPath, 'utf8').replace(
+          '<!-- append YYYY-MM-DD entries below this line -->\n',
+          '<!-- append YYYY-MM-DD entries below this line -->\n- 2026-10-08: closed 001-first-task-extra — longer sibling slug\n',
+        ),
+        'utf8',
+      );
       const beforeMission = readFileSync(missionPath, 'utf8');
       chmodSync(missionPath, 0o444);
 
