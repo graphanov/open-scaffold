@@ -281,4 +281,49 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(afterAbsEdit.summary.next_commands[0]).toBe('osc check -- <test-command>');
     expect(afterAbsEdit.summary.next_commands[0]).not.toContain('[local-path omitted]');
   });
+
+  it('fingerprints dirty submodules recursively and fails closed to unknown on oversized diffs', () => {
+    const subRepo = mkdtempSync(join(tmpdir(), 'osc-sub-src-'));
+    tempRoots.push(subRepo);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: subRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: subRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: subRepo, stdio: 'ignore' });
+    writeFileSync(join(subRepo, 'mod.ts'), 'export const mod = 1;\n', 'utf8');
+    execFileSync('git', ['add', '-A'], { cwd: subRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init submodule'], { cwd: subRepo, stdio: 'ignore' });
+
+    const parent = gitRepoFixture();
+    execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'deps/sub'], { cwd: parent, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add submodule'], { cwd: parent, stdio: 'ignore' });
+
+    // Start with an already-dirty submodule, run check, then edit the submodule again.
+    const subFile = join(parent, 'deps', 'sub', 'mod.ts');
+    writeFileSync(subFile, 'export const mod = 2;\n', 'utf8');
+    const subCheck = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', 'console.log("sub-ok")'], { cwd: parent, encoding: 'utf8' });
+    expect(subCheck.status, subCheck.stderr).toBe(0);
+    expect(evaluateCheckReceipts(parent)[0]?.freshness).toBe('fresh');
+
+    writeFileSync(subFile, 'export const mod = 3;\n', 'utf8');
+    expect(evaluateCheckReceipts(parent)[0]?.freshness).toBe('stale');
+
+    // Re-run check, then add/edit an untracked file inside the dirty submodule -> must also flip STALE.
+    const subCheck2 = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', 'console.log("sub-ok")'], { cwd: parent, encoding: 'utf8' });
+    expect(subCheck2.status, subCheck2.stderr).toBe(0);
+    expect(evaluateCheckReceipts(parent)[0]?.freshness).toBe('fresh');
+    writeFileSync(join(parent, 'deps', 'sub', 'extra.ts'), 'export const extra = 1;\n', 'utf8');
+    expect(evaluateCheckReceipts(parent)[0]?.freshness).toBe('stale');
+
+    // Oversized (>16 MiB) tracked diff must fail closed to freshness: "unknown", never falsely "fresh".
+    const bigRepo = gitRepoFixture();
+    const bigFile = join(bigRepo, 'big.txt');
+    writeFileSync(bigFile, Buffer.alloc(17 * 1024 * 1024, 'a'));
+    execFileSync('git', ['add', 'big.txt'], { cwd: bigRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add big fixture'], { cwd: bigRepo, stdio: 'ignore' });
+    writeFileSync(bigFile, Buffer.alloc(17 * 1024 * 1024, 'b'));
+    const bigCheck = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', 'console.log("big")'], { cwd: bigRepo, encoding: 'utf8' });
+    expect(bigCheck.status, bigCheck.stderr).toBe(0);
+    const bigReceipts = evaluateCheckReceipts(bigRepo);
+    expect(bigReceipts[0]?.working_tree_fingerprint).toBeNull();
+    expect(bigReceipts[0]?.freshness).toBe('unknown');
+  });
 });

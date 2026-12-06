@@ -14,8 +14,9 @@ const DEFAULT_BRANCHES = new Set(['main', 'master']);
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_CHECK_TAIL_CHARS = 1000;
 const MAX_CHECK_TAIL_LINES = 12;
-const MAX_UNTRACKED_HASH_BYTES = 2 * 1024 * 1024;
+const MAX_UNTRACKED_HASH_BYTES = 16 * 1024 * 1024;
 const MAX_REPLAY_ARGV_CHARS = 1024;
+const MAX_SUBMODULE_DEPTH = 4;
 
 export interface ObservedGitState {
   is_git_repo: boolean;
@@ -147,7 +148,7 @@ function parsePorcelainZ(raw: string): PorcelainEntry[] {
   return entries;
 }
 
-function hashUntrackedPath(root: string, relPath: string): string {
+function hashUntrackedPath(root: string, relPath: string): string | null {
   const absPath = join(root, relPath);
   try {
     const st = lstatSync(absPath);
@@ -160,15 +161,23 @@ function hashUntrackedPath(root: string, relPath: string): string {
         const contentHash = createHash('sha256').update(readFileSync(absPath)).digest('hex').slice(0, 16);
         return `${relPath}:file:${st.size}:${contentHash}`;
       }
-      return `${relPath}:large:${st.size}:${Math.trunc(st.mtimeMs)}`;
+      return null;
     }
-    return `${relPath}:other:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    return null;
   } catch {
-    return `${relPath}:missing`;
+    return null;
   }
 }
 
-export function observeGitState(root: string): ObservedGitState {
+function isNestedGitWorktree(absPath: string): boolean {
+  try {
+    return lstatSync(absPath).isDirectory() && existsSync(join(absPath, '.git'));
+  } catch {
+    return false;
+  }
+}
+
+export function observeGitState(root: string, depth = 0): ObservedGitState {
   const inside = runGit(root, ['rev-parse', '--is-inside-work-tree']);
   if (!inside || inside.trim() !== 'true') {
     return {
@@ -197,36 +206,69 @@ export function observeGitState(root: string): ObservedGitState {
   const headShort = headSha ? headSha.slice(0, 7) : null;
   const headSubjectRaw = headSha ? runGit(root, ['log', '-1', '--pretty=%s'])?.trim() ?? null : null;
   const headSubject = headSubjectRaw ? redactPacketText(headSubjectRaw, 120) : null;
-  const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all', '-z']) ?? '';
-  const trackedEntries = parsePorcelainZ(statusPorcelain).filter(
-    (entry) =>
-      entry.path !== '.osc/state' &&
-      !entry.path.startsWith('.osc/state/') &&
-      (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
-  );
+  const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '-z']);
+  const diffWorking = runGit(root, ['diff', '--no-color', '--binary']);
+  const diffCached = runGit(root, ['diff', '--cached', '--no-color', '--binary']);
+  const trackedEntries = statusPorcelain === null
+    ? []
+    : parsePorcelainZ(statusPorcelain).filter(
+      (entry) =>
+        entry.path !== '.osc/state' &&
+        !entry.path.startsWith('.osc/state/') &&
+        (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
+    );
   const dirtyFiles = trackedEntries
     .slice(0, 20)
     .map((entry) => redactPacketText(entry.path, 120))
     .filter(Boolean);
   const diffStatRaw = runGit(root, ['diff', '--stat']) ?? '';
   const diffStatSummary = diffStatRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? null;
+
+  let fingerprintValid = statusPorcelain !== null && diffWorking !== null && diffCached !== null;
   const statusFingerprintLines = trackedEntries.map((entry) =>
     entry.origPath ? `${entry.xy} ${entry.origPath} -> ${entry.path}` : `${entry.xy} ${entry.path}`,
   );
-  const untrackedFingerprints = trackedEntries
-    .filter((entry) => entry.xy === '??')
-    .map((entry) => hashUntrackedPath(realGitRoot, entry.path));
-  const fingerprintInput = [
-    headSha ?? 'no-head',
-    ...statusFingerprintLines,
-    '---untracked---',
-    ...untrackedFingerprints,
-    '---diff---',
-    runGit(root, ['diff', '--no-color']) ?? '',
-    '---cached---',
-    runGit(root, ['diff', '--cached', '--no-color']) ?? '',
-  ].join('\n');
-  const workingTreeFingerprint = createHash('sha256').update(fingerprintInput, 'utf8').digest('hex').slice(0, 16);
+  const untrackedFingerprints: string[] = [];
+  const nestedFingerprints: string[] = [];
+  if (fingerprintValid) {
+    for (const entry of trackedEntries) {
+      const normalizedRel = entry.path.replace(/\/+$/, '');
+      const absEntry = join(realGitRoot, normalizedRel);
+      if (isNestedGitWorktree(absEntry)) {
+        if (depth >= MAX_SUBMODULE_DEPTH) {
+          fingerprintValid = false;
+          break;
+        }
+        const subState = observeGitState(absEntry, depth + 1);
+        if (!subState.is_git_repo || !subState.working_tree_fingerprint) {
+          fingerprintValid = false;
+          break;
+        }
+        nestedFingerprints.push(`sub:${normalizedRel}:${subState.head_sha ?? 'none'}:${subState.working_tree_fingerprint}`);
+      } else if (entry.xy === '??') {
+        const hashed = hashUntrackedPath(realGitRoot, entry.path);
+        if (hashed === null) {
+          fingerprintValid = false;
+          break;
+        }
+        untrackedFingerprints.push(hashed);
+      }
+    }
+  }
+  const workingTreeFingerprint = fingerprintValid
+    ? createHash('sha256').update([
+      headSha ?? 'no-head',
+      ...statusFingerprintLines,
+      '---untracked---',
+      ...untrackedFingerprints,
+      '---nested---',
+      ...nestedFingerprints,
+      '---diff---',
+      diffWorking!,
+      '---cached---',
+      diffCached!,
+    ].join('\n'), 'utf8').digest('hex').slice(0, 16)
+    : null;
 
   return {
     is_git_repo: true,
@@ -600,7 +642,7 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
 
   receipts.sort((a, b) => b.recorded_at.localeCompare(a.recorded_at));
   return receipts.slice(0, 6).map((receipt) => {
-    if (!currentGit.is_git_repo || !receipt.working_tree_fingerprint || !currentGit.working_tree_fingerprint) {
+    if (!currentGit.is_git_repo) {
       return { ...receipt, freshness: 'unknown', stale_reason: null };
     }
     if (receipt.head_sha !== currentGit.head_sha) {
@@ -609,6 +651,9 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
         freshness: 'stale',
         stale_reason: `HEAD moved from ${receipt.head_short ?? 'none'} to ${currentGit.head_short ?? 'none'}`,
       };
+    }
+    if (!receipt.working_tree_fingerprint || !currentGit.working_tree_fingerprint) {
+      return { ...receipt, freshness: 'unknown', stale_reason: null };
     }
     if (receipt.working_tree_fingerprint !== currentGit.working_tree_fingerprint) {
       return {
