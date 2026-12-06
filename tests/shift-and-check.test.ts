@@ -326,4 +326,31 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(bigReceipts[0]?.working_tree_fingerprint).toBeNull();
     expect(bigReceipts[0]?.freshness).toBe('unknown');
   });
+
+  it('marks checks STALE when source files mutate mid-run and prioritizes shift handovers over backlog-only plans', () => {
+    const dir = gitRepoFixture();
+    // Create a backlog plan while no active plan exists.
+    execFileSync(tsx, [cli, 'plan', 'new', '010-future-backlog', '--stage', 'backlog'], { cwd: dir, encoding: 'utf8' });
+    execFileSync(tsx, [cli, 'handover', '--state', 'Working Gear 1 shift', '--next', 'Finish cache invalidation'], { cwd: dir, encoding: 'utf8' });
+
+    const beforeCheck = compileResume(dir);
+    expect(beforeCheck.summary.next_bounded_action).toBe('Finish cache invalidation');
+
+    // Command mutates app.txt before exiting 0 -> must NEVER report fresh.
+    const mutateRun = spawnSync(
+      tsx,
+      [cli, 'check', '--', 'node', '-e', 'require("node:fs").writeFileSync("app.txt", "mutated\\n")'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    expect(mutateRun.status, mutateRun.stderr).toBe(0);
+    const receipts = evaluateCheckReceipts(dir);
+    expect(receipts[0]?.mutated_during_run).toBe(true);
+    expect(receipts[0]?.freshness).toBe('stale');
+    expect(receipts[0]?.stale_reason).toContain('while check was running');
+
+    // Stale check rerun must also take precedence over backlog-only promotion.
+    const afterMutate = compileResume(dir);
+    expect(afterMutate.summary.next_bounded_action).toContain('Re-run stale verification check');
+    expect(afterMutate.summary.next_commands[0]).toContain('osc check -- node -e');
+  });
 });

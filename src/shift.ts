@@ -83,6 +83,7 @@ export interface CheckReceipt {
   head_sha: string | null;
   head_short: string | null;
   dirty_at_run: boolean;
+  mutated_during_run?: boolean;
   working_tree_fingerprint: string | null;
   output_tail: string;
 }
@@ -552,6 +553,12 @@ export function runObservedCheck(
   const absRoot = resolve(root);
   const execCwd = options.cwd ? resolve(options.cwd) : absRoot;
   const { cwd: relCwd, lossless: cwdLossless } = relativeCheckCwd(absRoot, execCwd);
+  const checksDir = join(absRoot, '.osc', 'state', 'checks');
+  assertScaffoldWriteDestination(absRoot, join(checksDir, 'latest.json'), 'file');
+  mkdirSync(checksDir, { recursive: true });
+  ensureOscStateIgnored(absRoot);
+
+  const gitBefore = observeGitState(absRoot);
   const [cmd, ...args] = commandArgs;
   const started = Date.now();
   const result = spawnSync(cmd, args, {
@@ -566,12 +573,16 @@ export function runObservedCheck(
   const stdout = result.stdout ?? '';
   const stderr = [result.stderr ?? '', result.error ? result.error.message : ''].filter(Boolean).join('\n');
 
-  const checksDir = join(absRoot, '.osc', 'state', 'checks');
-  assertScaffoldWriteDestination(absRoot, join(checksDir, 'latest.json'), 'file');
-  mkdirSync(checksDir, { recursive: true });
-  ensureOscStateIgnored(absRoot);
-
   const gitAfter = observeGitState(absRoot);
+  const bothObserved = Boolean(gitBefore.working_tree_fingerprint && gitAfter.working_tree_fingerprint);
+  const mutatedDuringRun = Boolean(
+    gitBefore.is_git_repo &&
+    gitAfter.is_git_repo &&
+    (gitBefore.branch !== gitAfter.branch ||
+      gitBefore.head_sha !== gitAfter.head_sha ||
+      (bothObserved && gitBefore.working_tree_fingerprint !== gitAfter.working_tree_fingerprint)),
+  );
+  const fingerprint = bothObserved ? gitBefore.working_tree_fingerprint : null;
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
   const id = checkSlug(commandDisplay, commandArgs, gitAfter.branch, relCwd);
@@ -588,10 +599,11 @@ export function runObservedCheck(
     exit_code: exitCode,
     status: exitCode === 0 ? 'pass' : 'fail',
     duration_ms: durationMs,
-    head_sha: gitAfter.head_sha,
-    head_short: gitAfter.head_short,
-    dirty_at_run: gitAfter.dirty_count > 0,
-    working_tree_fingerprint: gitAfter.working_tree_fingerprint,
+    head_sha: gitBefore.head_sha,
+    head_short: gitBefore.head_short,
+    dirty_at_run: gitBefore.dirty_count > 0 || gitAfter.dirty_count > 0,
+    mutated_during_run: mutatedDuringRun,
+    working_tree_fingerprint: fingerprint,
     output_tail: summarizeOutputTail(stdout, stderr),
   };
 
@@ -644,6 +656,13 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
   return receipts.slice(0, 6).map((receipt) => {
     if (!currentGit.is_git_repo) {
       return { ...receipt, freshness: 'unknown', stale_reason: null };
+    }
+    if (receipt.mutated_during_run) {
+      return {
+        ...receipt,
+        freshness: 'stale',
+        stale_reason: 'working tree changed while check was running',
+      };
     }
     if (receipt.head_sha !== currentGit.head_sha) {
       return {

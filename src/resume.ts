@@ -427,13 +427,7 @@ function deriveNextAction(input: {
       `${command} close ${input.plan.slug} --message "<what shipped>"`,
     );
   }
-  if (input.backlogCount > 0) {
-    return nextAction(
-      `No active plan. Promote one of the ${input.backlogCount} backlog plan(s) or create a new one.`,
-      `${command} plan move <slug> --to active`, `${command} plan new <slug> --stage active`,
-    );
-  }
-  if (input.shiftHandover.present) {
+  if (input.shiftHandover.present || input.observedChecks.some((item) => item.freshness === 'stale')) {
     const staleChecks = input.observedChecks.filter((item) => item.freshness === 'stale');
     if (staleChecks.length > 0) {
       const stale = staleChecks[0];
@@ -460,10 +454,18 @@ function deriveNextAction(input: {
         `${command} handover`,
       );
     }
+    if (input.shiftHandover.present) {
+      return nextAction(
+        `Update ${input.shiftHandover.path} with current progress or run a verified check (plans are opt-in for multi-shift work).`,
+        `${command} handover --state "<status>" --next "<next step>"`,
+        `${command} check -- <test-command>`,
+      );
+    }
+  }
+  if (input.backlogCount > 0) {
     return nextAction(
-      `Update ${input.shiftHandover.path} with current progress or run a verified check (plans are opt-in for multi-shift work).`,
-      `${command} handover --state "<status>" --next "<next step>"`,
-      `${command} check -- <test-command>`,
+      `No active plan. Promote one of the ${input.backlogCount} backlog plan(s) or create a new one.`,
+      `${command} plan move <slug> --to active`, `${command} plan new <slug> --stage active`,
     );
   }
   return nextAction('No active plan. Create the next bounded slice.', `${command} plan new <slug> --stage active`);
