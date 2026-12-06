@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import { dirname, join, relative, resolve } from 'node:path';
 import { redactLocalText, redactPacketText } from './handoff.js';
 import { assertScaffoldWriteDestination } from './init.js';
+import { assertNoSymlinkComponents, isInside } from './path-safety.js';
 import { redactSecrets } from './redaction.js';
 import { parseMarkdownSections } from './scaffold.js';
 
@@ -341,9 +342,30 @@ export function parseShiftHandoverMarkdown(markdown: string): ParsedShiftHandove
   };
 }
 
-function isRegularFile(path: string): boolean {
+function isContainedPath(root: string, targetPath: string): boolean {
   try {
-    return lstatSync(path).isFile();
+    const absRoot = resolve(root);
+    const absTarget = resolve(targetPath);
+    assertNoSymlinkComponents(absRoot, absTarget, 'shift path');
+    return isInside(realpathSync(absRoot), realpathSync(absTarget));
+  } catch {
+    return false;
+  }
+}
+
+function isContainedRegularFile(root: string, targetPath: string): boolean {
+  try {
+    if (!lstatSync(targetPath).isFile()) return false;
+    return isContainedPath(root, targetPath);
+  } catch {
+    return false;
+  }
+}
+
+function isContainedDirectory(root: string, targetPath: string): boolean {
+  try {
+    if (!lstatSync(targetPath).isDirectory()) return false;
+    return isContainedPath(root, targetPath);
   } catch {
     return false;
   }
@@ -355,7 +377,7 @@ export function readShiftHandover(
   gitState?: ObservedGitState,
 ): ShiftHandoverState {
   const target = resolveShiftTarget(root, explicitBranch, gitState);
-  if (isRegularFile(target.absolutePath)) {
+  if (isContainedRegularFile(root, target.absolutePath)) {
     const content = readFileSync(target.absolutePath, 'utf8');
     return {
       present: true,
@@ -367,7 +389,7 @@ export function readShiftHandover(
   }
   // On a feature branch without a branch shift yet, fall back read-only to .osc/handover.md if present.
   const fallbackPath = join(root, '.osc', 'handover.md');
-  if (target.isBranchScoped && isRegularFile(fallbackPath)) {
+  if (target.isBranchScoped && isContainedRegularFile(root, fallbackPath)) {
     const content = readFileSync(fallbackPath, 'utf8');
     return {
       present: true,
@@ -434,11 +456,11 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
   assertScaffoldWriteDestination(absRoot, target.absolutePath, 'file');
 
   let archivedPath: string | undefined;
-  const existing = !options.reset && isRegularFile(target.absolutePath)
+  const existing = !options.reset && isContainedRegularFile(absRoot, target.absolutePath)
     ? parseShiftHandoverMarkdown(readFileSync(target.absolutePath, 'utf8'))
     : { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' };
 
-  if (options.archive && isRegularFile(target.absolutePath)) {
+  if (options.archive && isContainedRegularFile(absRoot, target.absolutePath)) {
     const now = options.now ?? new Date();
     const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
     const slug = target.branch ? sanitizeBranchSlug(target.branch) : 'handover';
@@ -528,14 +550,14 @@ function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; loss
 
 function ensureOscStateIgnored(root: string): void {
   const oscDir = join(root, '.osc');
-  if (!existsSync(oscDir)) return;
+  if (!isContainedDirectory(root, oscDir)) return;
   const ignorePath = join(oscDir, '.gitignore');
   if (!existsSync(ignorePath)) {
     assertScaffoldWriteDestination(root, ignorePath, 'file');
     writeFileSync(ignorePath, 'state/\n', 'utf8');
     return;
   }
-  if (!isRegularFile(ignorePath)) return;
+  if (!isContainedRegularFile(root, ignorePath)) return;
   const current = readFileSync(ignorePath, 'utf8');
   if (!/^\s*state\/\s*$/m.test(current)) {
     writeFileSync(ignorePath, `${current.replace(/\s*$/, '')}\nstate/\n`, 'utf8');
@@ -623,19 +645,14 @@ export function runObservedCheck(
 export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState): EvaluatedCheckReceipt[] {
   const absRoot = resolve(root);
   const checksDir = join(absRoot, '.osc', 'state', 'checks');
-  if (!existsSync(checksDir)) return [];
-  try {
-    if (!lstatSync(checksDir).isDirectory()) return [];
-  } catch {
-    return [];
-  }
+  if (!isContainedDirectory(absRoot, checksDir)) return [];
 
   const currentGit = gitState ?? observeGitState(absRoot);
   const receipts: CheckReceipt[] = [];
   for (const name of readdirSync(checksDir).sort()) {
     if (!name.endsWith('.json') || name === 'latest.json') continue;
     const full = join(checksDir, name);
-    if (!isRegularFile(full)) continue;
+    if (!isContainedRegularFile(absRoot, full)) continue;
     try {
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<CheckReceipt>;
       if (parsed.schema !== CHECK_RECEIPT_SCHEMA || typeof parsed.command !== 'string') continue;

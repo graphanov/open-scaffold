@@ -1,8 +1,9 @@
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { buildAmbientTrustReport, type AmbientTrustReport } from './capture.js';
 import { redactPacketText } from './handoff.js';
 import { loadAcceptedImprovements, readFeedback } from './feedback.js';
+import { isInside } from './path-safety.js';
 import { inspectScaffold, parseChecklist, parsePlanFile, type ChecklistItem, type PlanSummary } from './scaffold.js';
 import { evaluateCheckReceipts, observeGitState, readShiftHandover, type EvaluatedCheckReceipt, type ObservedGitState, type ShiftHandoverState } from './shift.js';
 
@@ -123,7 +124,13 @@ function missionDigest(root: string): string {
   const candidates = [join(root, 'MISSION.md'), join(root, '.osc', 'context.md')];
   const path = candidates.find((candidate) => {
     if (!existsSync(candidate)) return false;
-    try { return lstatSync(candidate).isFile(); } catch { return false; }
+    try {
+      if (candidate.endsWith('context.md') && !lstatSync(join(root, '.osc')).isDirectory()) return false;
+      if (!lstatSync(candidate).isFile()) return false;
+      return isInside(realpathSync(resolve(root)), realpathSync(candidate));
+    } catch {
+      return false;
+    }
   });
   if (!path) return '';
   const body = readFileSync(path, 'utf8')

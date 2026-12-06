@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initializeCleanScaffold } from '../src/init.js';
@@ -352,5 +352,35 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const afterMutate = compileResume(dir);
     expect(afterMutate.summary.next_bounded_action).toContain('Re-run stale verification check');
     expect(afterMutate.summary.next_commands[0]).toContain('osc check -- node -e');
+  });
+
+  it('refuses to read shift handovers, context, or check receipts through symlinked .osc or .osc/shifts directories', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'osc-symlink-escape-'));
+    tempRoots.push(parent);
+    const externalSecret = join(parent, 'external-secret');
+    mkdirSync(join(externalSecret, 'state', 'checks'), { recursive: true });
+    writeFileSync(join(externalSecret, 'handover.md'), '# Shift Handover\n\n## State\n\nTOP SECRET EXTERNAL STATE\n', 'utf8');
+    writeFileSync(join(externalSecret, 'context.md'), '# Context\n\nTOP SECRET EXTERNAL CONTEXT\n', 'utf8');
+    const branchFile = `${sanitizeBranchSlug('feat/escape')}.md`;
+    writeFileSync(join(externalSecret, branchFile), '# Shift Handover\n\n## State\n\nTOP SECRET BRANCH STATE\n', 'utf8');
+
+    // Case 1: .osc itself is a directory symlink outside the repo
+    const repo1 = join(parent, 'repo1');
+    mkdirSync(repo1, { recursive: true });
+    symlinkSync(externalSecret, join(repo1, '.osc'), 'dir');
+    const mcpShift1 = callMcpTool('get_shift', {}, { root: repo1, allowWrite: false }) as { shift: { present: boolean; sections: { state: string } } };
+    expect(mcpShift1.shift.present).toBe(false);
+    expect(mcpShift1.shift.sections.state).toBe('');
+    const resumed1 = compileResume(repo1);
+    expect(resumed1.packet).not.toContain('TOP SECRET');
+
+    // Case 2: .osc/shifts is a directory symlink outside the repo while on a feature branch
+    const repo2 = gitRepoFixture();
+    execFileSync('git', ['checkout', '-b', 'feat/escape'], { cwd: repo2, stdio: 'ignore' });
+    symlinkSync(externalSecret, join(repo2, '.osc', 'shifts'), 'dir');
+    const mcpShift2 = callMcpTool('get_shift', {}, { root: repo2, allowWrite: false }) as { shift: { present: boolean; path: string; sections: { state: string } } };
+    // Must ignore the symlinked branch shift and fall back safely to contained .osc/handover.md (never external secret).
+    expect(mcpShift2.shift.path).toBe('.osc/handover.md');
+    expect(mcpShift2.shift.sections.state).not.toContain('TOP SECRET');
   });
 });

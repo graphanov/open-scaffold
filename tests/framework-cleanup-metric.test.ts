@@ -51,8 +51,8 @@ const cleanupBaselineLoc = 20_890;
 // 324: supply-chain hardening — bare-osc generated instructions, a pinned-npx fallback (generated templates, human docs, and first-run guidance), https/loopback enforcement for reviewer and cockpit endpoints, untrusted marking for remote text, refusal of npx-cache hook paths, and a shared packageVersion helper replacing three duplicates (+27 readable maintained lines, +1 file).
 // 312: partial-close diagnostic error, missing-stamp detection notice on ordinary retry, and idempotent --recover-mission recovery route (+58 readable maintained lines, no new file).
 // 215: v0.36.0 clean 3-file .osc/ init (interactive/idempotent), branch-aware Gear 1 shift handovers, deterministic osc check -- <cmd> stale-aware proof receipts, and MCP get_shift while retaining deprecated legacy surfaces for backward compatibility (+966 readable maintained lines, +1 file: src/shift.ts; legacy removal scheduled for 0.37/0.40).
-// 215 Codex review hardening: recursive untracked file content fingerprinting against git worktree root (--untracked-files=all --ignore-submodules=none -z), fail-closed oversized/errored git observation + binary-aware diffs + recursive dirty submodule fingerprinting + mid-run mutation detection, Gear 1 shift precedence over backlog-only plans, collision-safe branch shift slug hashing, pre-fingerprint .osc/.gitignore creation, dry-run instruction path checks, caller-subdirectory cwd preservation for monorepo osc check receipts, lossless safe replay_argv + shell-quoted stale-check reruns, and legacy init --dry-run / mixed-flag validation (+210 readable maintained lines, no new file).
-const cleanupTargetLoc = 18_289;
+// 215 Codex review hardening: recursive untracked file content fingerprinting against git worktree root (--untracked-files=all --ignore-submodules=none -z), fail-closed oversized/errored git observation + binary-aware diffs + recursive dirty submodule fingerprinting + mid-run mutation detection, Gear 1 shift precedence over backlog-only plans, strict symlink containment across shift/context/check reads, collision-safe branch shift slug hashing, pre-fingerprint .osc/.gitignore creation, dry-run instruction path checks, caller-subdirectory cwd preservation for monorepo osc check receipts, lossless safe replay_argv + shell-quoted stale-check reruns, and legacy init --dry-run / mixed-flag validation (+242 readable maintained lines, no new file).
+const cleanupTargetLoc = 18_321;
 const cleanupTargetFiles = 43;
 
 interface MaintainedSourceFile {
@@ -95,7 +95,7 @@ describe('framework cleanup maintained-source metric', () => {
     expect(files.map((file) => file.path)).toContain('src/cli.ts');
     expect(files.map((file) => file.path)).toContain('packages/runtime-omx/src/index.ts');
     expect(files.every((file) => maintainedRoots.some((root) => file.path === root || file.path.startsWith(`${root}/`)))).toBe(true);
-    expect(cleanupTargetLoc).toBe(18_289);
+    expect(cleanupTargetLoc).toBe(18_321);
     expect(totalLoc).toBeLessThanOrEqual(cleanupTargetLoc);
     expect(totalLoc).toBeLessThanOrEqual(cleanupBaselineLoc);
     expect(files.length).toBeLessThanOrEqual(cleanupTargetFiles);

@@ -28,7 +28,7 @@ function assertSafeRelativePath(path: string, label: string): void {
   if (normalized === '..' || normalized.split('/').includes('..')) throw new Error(`${label} must not contain ..: ${path}`);
 }
 
-function assertNoSymlinkComponents(baseRoot: string, target: string, label: string): void {
+export function assertNoSymlinkComponents(baseRoot: string, target: string, label: string): void {
   const base = resolve(baseRoot);
   const absoluteTarget = resolve(target);
   if (!isInside(base, absoluteTarget)) throw new Error(`${label} must stay inside its root: ${target}`);

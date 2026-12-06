@@ -125,6 +125,11 @@ function isRealFile(path: string): boolean {
   }
 }
 
+function hasCleanOscDir(root: string): boolean {
+  return isRealDirectory(join(root, OSC_NAMESPACE))
+    && (isRealFile(join(root, OSC_NAMESPACE, 'context.md')) || isRealFile(join(root, OSC_NAMESPACE, 'handover.md')));
+}
+
 export function inspectMission(root: string): MissionState {
   const path = join(root, 'MISSION.md');
   if (isRealFile(path)) {
@@ -135,7 +140,7 @@ export function inspectMission(root: string): MissionState {
     return { path, defined: true };
   }
   const contextPath = join(root, OSC_NAMESPACE, 'context.md');
-  if (isRealFile(contextPath)) {
+  if (isRealDirectory(join(root, OSC_NAMESPACE)) && isRealFile(contextPath)) {
     const text = readText(contextPath);
     if (text.includes('context:unset') || text.includes('TODO: define context')) {
       return { path: contextPath, defined: false, reason: 'context unset marker present' };
@@ -178,7 +183,7 @@ export function findScaffoldRoot(start = process.cwd()): string | null {
   let current = resolve(start);
   while (true) {
     const hasLegacy = existsSync(join(current, OSC_NAMESPACE, 'plans')) && existsSync(join(current, OSC_NAMESPACE, 'releases'));
-    const hasCleanOsc = isRealFile(join(current, OSC_NAMESPACE, 'context.md')) || isRealFile(join(current, OSC_NAMESPACE, 'handover.md'));
+    const hasCleanOsc = hasCleanOscDir(current);
     if (hasLegacy || hasCleanOsc) {
       return current;
     }
@@ -388,8 +393,11 @@ function assertMissionReady(root: string): { missionPath: string; mission: strin
     return { missionPath, mission };
   }
   const contextPath = join(root, OSC_NAMESPACE, 'context.md');
-  if (isRealFile(contextPath)) {
+  if (isRealDirectory(join(root, OSC_NAMESPACE)) && isRealFile(contextPath)) {
     const changelogPath = join(root, OSC_NAMESPACE, 'CHANGELOG.md');
+    if (existsSync(changelogPath) && !isRealFile(changelogPath)) {
+      throw new Error(`Refusing to read/write non-regular file: ${relative(root, changelogPath)}`);
+    }
     const changelog = existsSync(changelogPath)
       ? readFileSync(changelogPath, 'utf8')
       : '# Changelog\n\n## Changelog\n\n<!-- append YYYY-MM-DD entries below this line -->\n';
@@ -442,7 +450,7 @@ export function createPlanSkeleton(slug: string, stage: PlanCreationStage, start
   const safeSlug = assertSafeSlug(slug);
   const root = requireScaffoldRoot(start);
   const stageDir = join(root, OSC_NAMESPACE, 'plans', stage);
-  const isCleanOsc = isRealFile(join(root, OSC_NAMESPACE, 'context.md')) || isRealFile(join(root, OSC_NAMESPACE, 'handover.md'));
+  const isCleanOsc = hasCleanOscDir(root);
   if (!existsSync(stageDir)) {
     if (isCleanOsc) mkdirSync(stageDir, { recursive: true });
     else throw new Error(`Open Scaffold stage folder missing: ${relative(root, stageDir)}`);
@@ -465,7 +473,7 @@ export function createEvidenceNoteSkeleton(slug: string, start = process.cwd(), 
     throw new Error(`Plan not found: ${safeSlug}.md in .osc/plans/{active,backlog,blocked,done}. Create or move the plan before creating evidence.`);
   }
   const releasesDir = join(root, OSC_NAMESPACE, 'releases');
-  const isCleanOsc = isRealFile(join(root, OSC_NAMESPACE, 'context.md')) || isRealFile(join(root, OSC_NAMESPACE, 'handover.md'));
+  const isCleanOsc = hasCleanOscDir(root);
   if (!existsSync(releasesDir)) {
     if (isCleanOsc) mkdirSync(releasesDir, { recursive: true });
     else throw new Error(`Open Scaffold releases folder missing: ${relative(root, releasesDir)}`);
