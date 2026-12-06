@@ -161,7 +161,7 @@ function hashUntrackedPath(root: string, relPath: string): string | null {
     if (st.isFile()) {
       if (st.size <= MAX_UNTRACKED_HASH_BYTES) {
         const contentHash = createHash('sha256').update(readFileSync(absPath)).digest('hex').slice(0, 16);
-        return `${relPath}:file:${st.size}:${contentHash}`;
+        return `${relPath}:file:${st.mode & 0o777}:${st.size}:${contentHash}`;
       }
       return null;
     }

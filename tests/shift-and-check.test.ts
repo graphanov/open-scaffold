@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initializeCleanScaffold } from '../src/init.js';
@@ -179,6 +179,17 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const afterEdit = evaluateCheckReceipts(dir);
     expect(afterEdit[0]?.freshness).toBe('stale');
     expect(afterEdit[0]?.stale_reason).toBe('working tree modified after check');
+
+    // On POSIX, changing executable permissions on an untracked script must also invalidate the receipt.
+    if (process.platform !== 'win32') {
+      const scriptPath = join(untrackedDir, 'run.sh');
+      writeFileSync(scriptPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      const execRun = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', 'console.log("chmod-ok")'], { cwd: dir, encoding: 'utf8' });
+      expect(execRun.status, execRun.stderr).toBe(0);
+      expect(evaluateCheckReceipts(dir)[0]?.freshness).toBe('fresh');
+      chmodSync(scriptPath, 0o644);
+      expect(evaluateCheckReceipts(dir)[0]?.freshness).toBe('stale');
+    }
   });
 
   it('keeps initial check receipt FRESH in a repo that did not yet have .osc/.gitignore', () => {
