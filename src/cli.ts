@@ -450,14 +450,16 @@ function checkCommand(args: string[]): void {
   }
   if (!cmdArgs.length) die(usageText, 2);
   const wantsJson = flagArgs.includes('--json');
-  const root = findScaffoldRoot(process.cwd()) ?? process.cwd();
-  const { receipt, receiptPath, stdout, stderr } = runObservedCheck(root, cmdArgs);
+  const callerCwd = process.cwd();
+  const root = findScaffoldRoot(callerCwd) ?? callerCwd;
+  const { receipt, receiptPath, stdout, stderr } = runObservedCheck(root, cmdArgs, { cwd: callerCwd });
   if (wantsJson) {
     console.log(JSON.stringify({ receipt, receipt_path: receiptPath }, null, 2));
   } else {
     if (stdout) process.stdout.write(stdout);
     if (stderr) process.stderr.write(stderr);
-    console.error(`[osc check ${receipt.status.toUpperCase()}] ${receipt.command} (${receipt.duration_ms}ms @ ${receipt.head_short ?? 'local'}) -> ${receiptPath}`);
+    const cwdSuffix = receipt.cwd && receipt.cwd !== '.' ? ` in ${receipt.cwd}` : '';
+    console.error(`[osc check ${receipt.status.toUpperCase()}] ${receipt.command}${cwdSuffix} (${receipt.duration_ms}ms @ ${receipt.head_short ?? 'local'}) -> ${receiptPath}`);
   }
   process.exitCode = receipt.exit_code;
 }

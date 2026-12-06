@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initializeCleanScaffold } from '../src/init.js';
@@ -197,5 +197,39 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     });
     expect(run.status).toBe(0);
     expect(evaluateCheckReceipts(dir)[0]?.freshness).toBe('fresh');
+  });
+
+  it('executes osc check in the caller subdirectory while storing distinct receipts at scaffold root', () => {
+    const dir = gitRepoFixture();
+    const pkgA = join(dir, 'packages', 'pkg-a');
+    const pkgB = join(dir, 'packages', 'pkg-b');
+    mkdirSync(pkgA, { recursive: true });
+    mkdirSync(pkgB, { recursive: true });
+
+    const runA = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-p', 'process.cwd()'], {
+      cwd: pkgA,
+      encoding: 'utf8',
+    });
+    expect(runA.status, runA.stderr).toBe(0);
+    expect(realpathSync(runA.stdout.trim())).toBe(realpathSync(pkgA));
+    expect(runA.stderr).toContain('in packages/pkg-a');
+    expect(existsSync(join(pkgA, '.osc'))).toBe(false);
+
+    const runB = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-p', 'process.cwd()'], {
+      cwd: pkgB,
+      encoding: 'utf8',
+    });
+    expect(runB.status, runB.stderr).toBe(0);
+    expect(realpathSync(runB.stdout.trim())).toBe(realpathSync(pkgB));
+    expect(runB.stderr).toContain('in packages/pkg-b');
+
+    const receipts = evaluateCheckReceipts(dir);
+    expect(receipts).toHaveLength(2);
+    expect(receipts.map((r) => r.cwd).sort()).toEqual(['packages/pkg-a', 'packages/pkg-b']);
+    expect(receipts.every((r) => r.freshness === 'fresh')).toBe(true);
+
+    const resumed = compileResume(dir);
+    expect(resumed.packet).toContain('in packages/pkg-a');
+    expect(resumed.packet).toContain('in packages/pkg-b');
   });
 });

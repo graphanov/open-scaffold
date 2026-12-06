@@ -436,9 +436,14 @@ function deriveNextAction(input: {
   if (input.shiftHandover.present) {
     const staleChecks = input.observedChecks.filter((item) => item.freshness === 'stale');
     if (staleChecks.length > 0) {
+      const stale = staleChecks[0];
+      const cwdHint = stale.cwd && stale.cwd !== '.' ? ` (in ${stale.cwd})` : '';
+      const rerun = stale.cwd && stale.cwd !== '.'
+        ? `(cd ${stale.cwd} && ${command} check -- ${stale.command})`
+        : `${command} check -- ${stale.command}`;
       return nextAction(
-        `Re-run stale verification check (${staleChecks[0].command}: ${staleChecks[0].stale_reason ?? 'code changed'}) before handing off.`,
-        `${command} check -- ${staleChecks[0].command}`,
+        `Re-run stale verification check (${stale.command}${cwdHint}: ${stale.stale_reason ?? 'code changed'}) before handing off.`,
+        rerun,
         `${command} handover`,
       );
     }
@@ -538,7 +543,8 @@ function renderShiftAndProof(summary: ResumeSummary): string[] {
     }
     for (const check of checks.slice(0, 4)) {
       const freshness = check.freshness === 'stale' ? `STALE (${check.stale_reason ?? 'changed'})` : check.freshness.toUpperCase();
-      lines.push(`- [${check.status.toUpperCase()} | ${freshness}] \`${check.command}\` (${check.duration_ms}ms @ ${check.head_short ?? 'local'})`);
+      const cwdPart = check.cwd && check.cwd !== '.' ? ` in ${check.cwd}` : '';
+      lines.push(`- [${check.status.toUpperCase()} | ${freshness}] \`${check.command}\`${cwdPart} (${check.duration_ms}ms @ ${check.head_short ?? 'local'})`);
     }
     lines.push('');
   }

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { redactPacketText } from './handoff.js';
 import { assertScaffoldWriteDestination } from './init.js';
@@ -71,6 +71,7 @@ export interface CheckReceipt {
   id: string;
   recorded_at: string;
   branch: string | null;
+  cwd: string;
   command: string;
   argv: string[];
   exit_code: number;
@@ -398,7 +399,10 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
   const freshChecks = attachBranchChecks
     ? evaluateCheckReceipts(absRoot, gitState)
       .filter((receipt) => receipt.freshness === 'fresh')
-      .map((receipt) => `${receipt.command} -> ${receipt.status.toUpperCase()} (${receipt.head_short ?? 'local'}, ${receipt.duration_ms}ms)`)
+      .map((receipt) => {
+        const cwdPart = receipt.cwd && receipt.cwd !== '.' ? ` (in ${receipt.cwd})` : '';
+        return `${receipt.command}${cwdPart} -> ${receipt.status.toUpperCase()} (${receipt.head_short ?? 'local'}, ${receipt.duration_ms}ms)`;
+      })
     : [];
 
   const verifiedInput = options.verified?.length
@@ -437,11 +441,21 @@ function summarizeOutputTail(stdout: string, stderr: string): string {
   return `…${redacted.slice(-(MAX_CHECK_TAIL_CHARS - 1)).trimStart()}`;
 }
 
-function checkSlug(command: string, branch: string | null): string {
+function checkSlug(command: string, branch: string | null, relCwd: string): string {
   const branchPart = branch ? sanitizeBranchSlug(branch) : 'main';
-  const cmdPart = slugifySegment(command, 48);
-  const hash = createHash('sha256').update(command, 'utf8').digest('hex').slice(0, 8);
-  return `${branchPart}--${cmdPart}-${hash}`;
+  const cwdPart = relCwd !== '.' ? `${slugifySegment(relCwd, 24)}-` : '';
+  const cmdPart = slugifySegment(command, 40);
+  const hash = createHash('sha256').update(`${relCwd}\0${command}`, 'utf8').digest('hex').slice(0, 8);
+  return `${branchPart}--${cwdPart}${cmdPart}-${hash}`;
+}
+
+function relativeCheckCwd(absRoot: string, execCwd: string): string {
+  const realRoot = (() => { try { return realpathSync(absRoot); } catch { return absRoot; } })();
+  const realExec = (() => { try { return realpathSync(execCwd); } catch { return execCwd; } })();
+  const rel = relative(realRoot, realExec).replace(/\\/g, '/');
+  if (!rel || rel === '.') return '.';
+  if (rel.startsWith('..') || /^[A-Za-z]:/.test(rel)) return '.';
+  return redactPacketText(rel, 120);
 }
 
 function ensureOscStateIgnored(root: string): void {
@@ -463,16 +477,18 @@ function ensureOscStateIgnored(root: string): void {
 export function runObservedCheck(
   root: string,
   commandArgs: string[],
-  options: { timeoutMs?: number; now?: Date } = {},
+  options: { cwd?: string; timeoutMs?: number; now?: Date } = {},
 ): { receipt: CheckReceipt; receiptPath: string; stdout: string; stderr: string } {
   if (!commandArgs.length || !commandArgs[0].trim()) {
     throw new Error('Missing command to run. Usage: osc check -- <command> [args...]');
   }
   const absRoot = resolve(root);
+  const execCwd = options.cwd ? resolve(options.cwd) : absRoot;
+  const relCwd = relativeCheckCwd(absRoot, execCwd);
   const [cmd, ...args] = commandArgs;
   const started = Date.now();
   const result = spawnSync(cmd, args, {
-    cwd: absRoot,
+    cwd: execCwd,
     encoding: 'utf8',
     shell: false,
     maxBuffer: 8 * 1024 * 1024,
@@ -491,13 +507,14 @@ export function runObservedCheck(
   const gitAfter = observeGitState(absRoot);
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
-  const id = checkSlug(commandDisplay, gitAfter.branch);
+  const id = checkSlug(commandDisplay, gitAfter.branch, relCwd);
 
   const receipt: CheckReceipt = {
     schema: CHECK_RECEIPT_SCHEMA,
     id,
     recorded_at: recordedAt,
     branch: gitAfter.branch,
+    cwd: relCwd,
     command: commandDisplay,
     argv: commandArgs.map((part) => redactPacketText(part, 120)),
     exit_code: exitCode,
@@ -543,7 +560,7 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<CheckReceipt>;
       if (parsed.schema !== CHECK_RECEIPT_SCHEMA || typeof parsed.command !== 'string') continue;
       if (currentGit.is_git_repo && currentGit.branch && parsed.branch && parsed.branch !== currentGit.branch) continue;
-      receipts.push(parsed as CheckReceipt);
+      receipts.push({ ...(parsed as CheckReceipt), cwd: typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : '.' });
     } catch {
       continue;
     }
