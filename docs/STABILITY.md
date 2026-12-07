@@ -13,12 +13,12 @@ Everything Open Scaffold does not claim, in one place:
 - **The benchmark program is pilot-grade and partly self-run.** One worker model, n=1 cells, owner-built instrument (preregistration, hidden inputs, blind double-implementation, and kill rules as mitigations); replication with humans and larger n is open work. The older bounded `examples/proof/` fixture remains a separate, narrower surface.
 - **It is not a compliance certification, sandbox, or security guarantee.** It produces structural evidence a process can build on; it does not replace the process.
 - **Humans own merge, publish, release, and deployment.** Nothing in Open Scaffold self-approves.
-- **Historical `v1.0.x` packages exist** as immutable publication history; the forward line is `v0.36.x` and the next 1.0 will be cut when the contract has earned it.
+- **Historical `v1.0.x` packages exist** as immutable publication history; the forward line is `v0.37.x` and the next 1.0 will be cut when the contract has earned it.
 
 ## Release status
 
-- Current cadence: pre-1.0 hardening on the `v0.37.x` line (`0.37.0` prepared in repository; observed live publication remains `0.36.0` until owner release gates run).
-- Observed publication: [npm `open-scaffold@0.36.0`](https://www.npmjs.com/package/open-scaffold/v/0.36.0), with npm `latest` pointing to `0.36.0`, and [GitHub Release `v0.36.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.36.0) from merged commit `3eb9e3fd5aadf4330f43be696811052f585c8971` (PR #334). [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/47720635971) used that same source (transparency log `4285126405`). Earlier `0.35.1` publication (`aeb3572f`, run `47703828892`) and `0.35.0` publication evidence ([plan 182](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md)) remain preserved in git history.
+- Current cadence: pre-1.0 hardening on the `v0.37.x` line.
+- Observed publication: [npm `open-scaffold@0.37.0`](https://www.npmjs.com/package/open-scaffold/v/0.37.0), with npm `latest` pointing to `0.37.0`, and [GitHub Release `v0.37.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.37.0) from merged commit `e40dab05c1dded8edd4fdc86a4cf200d7366044b` (PR #336). [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/47842495524) used that same source (transparency log `4287203054`). Earlier `0.36.0` (`3eb9e3fd`, run `47720635971`), `0.35.1` (`aeb3572f`, run `47703828892`), and `0.35.0` ([plan 182](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md)) publication evidence remain preserved in git history.
 - Historical note: `v1.0.x` exists as a previously published launch line (most recent tag: `v1.0.5`) and remains immutable package/release history.
 - Current repository package version: check `package.json`.
 - Live npm package truth: check `npm view open-scaffold version dist-tags --json`.
