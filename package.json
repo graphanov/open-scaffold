@@ -1,7 +1,7 @@
 {
   "name": "open-scaffold",
-  "version": "0.37.0",
-  "description": "Pre-1.0 git-native shift handover notebook and observed proof CLI for AI-assisted work.",
+  "version": "0.40.0",
+  "description": "Honest branch shift notes and dual-fingerprint local test receipts for developers who code with AI.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,16 +13,13 @@
   },
   "keywords": [
     "ai-agents",
-    "agentic-development",
-    "repo-native",
-    "work-record",
+    "ai-coding",
+    "shift-handover",
     "handoff",
-    "evidence",
-    "review",
-    "proof-boundaries",
+    "test-receipts",
+    "mcp",
     "pre-1-0",
-    "scaffold",
-    "workflow"
+    "cli"
   ],
   "type": "module",
   "bin": {
@@ -31,43 +28,20 @@
     "open-scaffold": "dist/cli.js"
   },
   "scripts": {
-    "build:core": "tsc -p tsconfig.json",
-    "build:runtime-omx": "tsc -p packages/runtime-omx/tsconfig.json",
-    "build": "npm run build:core && npm run build:runtime-omx",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
     "prepack": "npm run build",
     "test": "vitest run",
-    "test:runtime-omx": "vitest run packages/runtime-omx/tests",
-    "smoke:e2e": "vitest run tests/e2e/lifecycle.test.ts",
+    "smoke:e2e": "vitest run tests/e2e/newcomer.test.ts",
     "osc": "tsx src/cli.ts"
   },
   "files": [
     "dist",
-    ".devcontainer",
-    ".osc/.gitignore",
-    ".osc/cockpit.example.json",
-    ".osc/RULES.md",
-    ".osc/plans/WORKFLOW.md",
-    ".osc/plans/README.md",
-    ".osc/plans/handoff-template.md",
-    ".osc/plans/templates",
-    ".osc/releases/README.md",
-    ".osc/specs/.gitkeep",
-    "examples/attempt-compare",
     "examples/hooks",
-    "examples/proof",
-    "examples/resume-demo",
     "docs",
-    "packages/runtime-omx/README.md",
-    "python",
     "README.md",
     "SKILL.md",
     "SECURITY.md",
-    "LICENSE",
-    "amend.sh",
-    "bootstrap.sh",
-    "close.sh",
-    "delegate.sh",
-    "verify.sh"
+    "LICENSE"
   ],
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=24.0.0"

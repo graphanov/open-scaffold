@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
-import { redactLocalText, redactPacketText } from './handoff.js';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertScaffoldWriteDestination } from './init.js';
-import { assertNoSymlinkComponents, isInside } from './path-safety.js';
-import { redactSecrets } from './redaction.js';
+import { assertNoSymlinkComponents, isInside, writeFileUnder } from './path-safety.js';
+import { redactLocalText, redactPacketText, redactSecrets } from './redaction.js';
 
 export const SHIFT_HANDOVER_SCHEMA = 'open-scaffold.shift-handover.v1';
 export const CHECK_RECEIPT_SCHEMA = 'open-scaffold.check-receipt.v1';
@@ -39,8 +38,9 @@ export interface ObservedGitState {
   head_sha: string | null;
   head_short: string | null;
   head_subject: string | null;
-  dirty_count: number;
+  dirty_count: number | null;
   dirty_files: string[];
+  status_ok?: boolean;
   diff_stat: string | null;
   working_tree_fingerprint: string | null;
   handover_scope_path?: string | null;
@@ -103,6 +103,8 @@ export interface CheckReceipt {
   head_short: string | null;
   dirty_at_run: boolean;
   mutated_during_run?: boolean;
+  branch_conflict?: boolean;
+  branch_identity?: 'named' | 'detached' | 'non_git' | 'unavailable';
   working_tree_fingerprint: string | null;
   fingerprint_scope_version?: number;
   handover_scope_path?: string | null;
@@ -148,7 +150,11 @@ function runGitCmd(root: string, args: string[], budget: ObserveBudget, forceCLo
   }
   const res = spawnSync('git', args, {
     cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: forceCLocale ? { ...process.env, LC_ALL: 'C', LANG: 'C' } : undefined,
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: '0',
+      ...(forceCLocale ? { LC_ALL: 'C', LANG: 'C' } : {}),
+    },
     maxBuffer: Math.max(1, Math.min(16 * 1024 * 1024, budget.remainingBytes + 1)),
     timeout: Math.min(5000, remainingMs),
   });
@@ -400,12 +406,13 @@ export function observeGitState(root: string, depth = 0, options?: ObserveGitOpt
     );
     return {
       is_git_repo: false, branch: null, is_default_branch: true, head_sha: null, head_short: null, head_subject: null,
-      dirty_count: 0, dirty_files: [], diff_stat: null, working_tree_fingerprint: null,
+      dirty_count: confirmedNotGit ? 0 : null, dirty_files: [], status_ok: confirmedNotGit, diff_stat: null, working_tree_fingerprint: null,
       handover_scope_path: null, non_handover_fingerprint: null, identity_ok: confirmedNotGit, observation_ok: confirmedNotGit,
     };
   }
   const topRes = git(['rev-parse', '--show-toplevel']);
-  const realGitRoot = realPathSafe(topRes.ok && topRes.stdout.trim() ? topRes.stdout.trim() : root);
+  const topOut = topRes.ok ? topRes.stdout.replace(/\r?\n$/, '') : '';
+  const realGitRoot = realPathSafe(topOut || root);
   const realRoot = realPathSafe(root);
   const cwdRelFromGit = toGitPath(relative(realGitRoot, realRoot)).replace(/\/+$/, '');
   const realOscState = toGitPath(relative(realGitRoot, join(realRoot, '.osc', 'state'))).replace(/\/+$/, '');
@@ -435,14 +442,15 @@ export function observeGitState(root: string, depth = 0, options?: ObserveGitOpt
   const headSubjectRes = headSha ? git(['log', '-1', '--pretty=%s']) : null;
   const headSubject = headSubjectRes?.ok && headSubjectRes.stdout.trim() ? redactPacketText(headSubjectRes.stdout.trim(), 120) : null;
   const statusRes = git(['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '-z']);
-  const diffWorkRes = git(['diff', '--no-color', '--binary']);
-  const diffCachedRes = git(['diff', '--cached', '--no-color', '--binary']);
+  const diffFlags = ['--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--no-color', '--binary'];
+  const diffWorkRes = git(['diff', ...diffFlags]);
+  const diffCachedRes = git(['diff', '--cached', ...diffFlags]);
   const trackedEntries = !statusRes.ok ? [] : parsePorcelainZ(statusRes.stdout).filter((entry) =>
     entry.path !== '.osc/state' && !entry.path.startsWith('.osc/state/') &&
     (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
   );
   const dirtyFiles = trackedEntries.slice(0, 20).map((entry) => redactPacketText(entry.path, 120)).filter(Boolean);
-  const diffStatRes = git(['diff', '--stat']);
+  const diffStatRes = git(['diff', '--no-ext-diff', '--no-textconv', '--stat']);
   const diffStatSummary = (diffStatRes.ok ? diffStatRes.stdout : '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? null;
 
   const expired = () => budget.exceeded || Date.now() >= budget.deadlineAt;
@@ -493,7 +501,7 @@ export function observeGitState(root: string, depth = 0, options?: ObserveGitOpt
   return {
     is_git_repo: true, branch, is_default_branch: branch === null || DEFAULT_BRANCHES.has(branch),
     head_sha: headSha, head_short: headShort, head_subject: headSubject,
-    dirty_count: trackedEntries.length, dirty_files: dirtyFiles,
+    dirty_count: statusRes.ok ? trackedEntries.length : null, dirty_files: dirtyFiles, status_ok: statusRes.ok,
     diff_stat: diffStatSummary ? redactPacketText(diffStatSummary, 120) : null,
     working_tree_fingerprint: finalValid ? workingTreeFingerprint : null,
     handover_scope_path: handoverScopePath, non_handover_fingerprint: finalValid ? subset.fingerprint : null,
@@ -540,9 +548,63 @@ function frontMatterEndOffset(text: string): number {
   return 0;
 }
 
+const SETEXT_UNDERLINE_RE = /^[ ]{0,3}(=+|-+)[ \t]*$/;
+const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const NON_PARAGRAPH_START_RE = /^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)/;
+
+function leadingIndentCols(line: string): number {
+  let col = 0;
+  for (const ch of line) {
+    if (ch === ' ') col += 1;
+    else if (ch === '\t') col += 4 - (col % 4);
+    else break;
+  }
+  return col;
+}
+
+function stripLeadingCols(line: string, cols: number): string {
+  let col = 0;
+  let idx = 0;
+  while (idx < line.length && col < cols) {
+    if (line[idx] === ' ') { col += 1; idx += 1; }
+    else if (line[idx] === '\t') { col += 4 - (col % 4); idx += 1; }
+    else break;
+  }
+  return line.slice(idx);
+}
+
+function matchOpenFence(text: string): { ch: string; len: number } | null {
+  const m = text.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  if (m[1][0] === '`' && m[2].includes('`')) return null;
+  return { ch: m[1][0], len: m[1].length };
+}
+
+function computeListMarker(line: string): { listIndent: number; rest: string; isIndentedCode: boolean } | null {
+  const m = line.match(/^([ ]{0,3}(?:[-*+]|\d{1,9}[.)]))([ \t]+|$)(.*)$/);
+  if (!m) return null;
+  const markerCol = leadingIndentCols(m[1].replace(/[^\t]/g, ' '));
+  const ws = m[2];
+  const rest = m[3];
+  if (!ws || !rest.trim()) return { listIndent: markerCol + 1, rest: '', isIndentedCode: false };
+  let col = markerCol;
+  for (const ch of ws) col += ch === '\t' ? 4 - (col % 4) : 1;
+  // CommonMark §5.2: 5+ spaces after bullet starts an indented code block; only the first space sets list indent.
+  if (col - markerCol >= 5) return { listIndent: markerCol + 1, rest, isIndentedCode: true };
+  return { listIndent: col, rest, isIndentedCode: false };
+}
+
+function isListParagraphContent(rest: string, isIndentedCode: boolean): boolean {
+  if (isIndentedCode || !rest.trim()) return false;
+  return !/^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>)/.test(rest) && !THEMATIC_BREAK_RE.test(rest) && !matchOpenFence(rest);
+}
+
 function walkMarkdownLines(text: string, skipFrontMatter = false, initialInComment = false): MdLineInfo[] {
   const out: MdLineInfo[] = [];
-  let fence: { ch: string; len: number } | null = null;
+  let fence: { ch: string; len: number; containerListIndent: number; inBlockquote: boolean } | null = null;
+  let listIndent = 0;
+  let inListPara = false;
+  let topPara = false;
   let inComment = initialInComment;
   let codeCloseAt = 0;
   let offset = 0;
@@ -551,6 +613,8 @@ function walkMarkdownLines(text: string, skipFrontMatter = false, initialInComme
     const start = offset;
     offset += raw.length;
     const line = raw.replace(/\r?\n$/, '');
+    const isBlank = !line.trim();
+    const indent = leadingIndentCols(line);
     const push = (inFence: boolean, skipHeading: boolean, visible: string, spans: MdSpan[], endedInComment = inComment) =>
       out.push({ raw, line, start, end: offset, inFence, skipHeading, endedInComment, visible, spans });
     if (start < fmEnd) { push(false, true, '', [{ isProtected: true, text: raw }], false); continue; }
@@ -560,17 +624,148 @@ function walkMarkdownLines(text: string, skipFrontMatter = false, initialInComme
       continue;
     }
     if (fence) {
-      push(true, true, line, [{ isProtected: true, text: raw }], false);
-      const close = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
-      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
-      continue;
+      let exitedContainer = false;
+      if (fence.containerListIndent > 0 && !isBlank && indent < fence.containerListIndent) {
+        exitedContainer = true;
+        listIndent = 0;
+        inListPara = false;
+      } else if (fence.inBlockquote) {
+        const afterList = fence.containerListIndent > 0 ? stripLeadingCols(line, fence.containerListIndent) : line;
+        if (!/^[ ]{0,3}>/.test(afterList)) exitedContainer = true;
+      }
+      if (exitedContainer) {
+        fence = null;
+      } else {
+        push(true, true, line, [{ isProtected: true, text: raw }], false);
+        let inner = fence.containerListIndent > 0 ? stripLeadingCols(line, fence.containerListIndent) : line;
+        if (fence.inBlockquote) inner = inner.replace(/^[ ]{0,3}>[ ]?/, '');
+        const close = inner.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+        continue;
+      }
     }
     const startedInCode = codeCloseAt > start;
-    const openFence = !inComment && !startedInCode ? line.match(/^[ \t]{0,3}(`{3,}|~{3,})/) : null;
-    if (openFence) {
-      fence = { ch: openFence[1][0], len: openFence[1].length };
-      push(true, true, line, [{ isProtected: true, text: raw }], false);
-      continue;
+    if (!inComment && !startedInCode) {
+      if (isBlank) {
+        inListPara = false;
+        topPara = false;
+      } else {
+        let handledInList = false;
+        if (listIndent > 0) {
+          if (indent >= listIndent) {
+            handledInList = true;
+            topPara = false;
+            const inner = stripLeadingCols(line, listIndent);
+            const innerBq = inner.match(/^[ ]{0,3}>[ ]?(.*)$/);
+            if (innerBq) {
+              inListPara = false;
+              const bqFence = matchOpenFence(innerBq[1]);
+              if (bqFence) {
+                fence = { ...bqFence, containerListIndent: listIndent, inBlockquote: true };
+                push(true, true, line, [{ isProtected: true, text: raw }], false);
+                continue;
+              }
+            } else if (THEMATIC_BREAK_RE.test(inner)) {
+              inListPara = false;
+            } else {
+              const nestedLm = computeListMarker(inner);
+              if (nestedLm) {
+                const inlineBq = !nestedLm.isIndentedCode ? nestedLm.rest.match(/^[ ]{0,3}>[ ]?(.*)$/) : null;
+                if (inlineBq) {
+                  inListPara = false;
+                  const bqFence = matchOpenFence(inlineBq[1]);
+                  if (bqFence) {
+                    fence = { ...bqFence, containerListIndent: listIndent, inBlockquote: true };
+                    push(true, true, line, [{ isProtected: true, text: raw }], false);
+                    continue;
+                  }
+                } else {
+                  const inlineFence = !nestedLm.isIndentedCode ? matchOpenFence(nestedLm.rest) : null;
+                  if (inlineFence) {
+                    inListPara = false;
+                    fence = { ...inlineFence, containerListIndent: listIndent, inBlockquote: false };
+                    push(true, true, line, [{ isProtected: true, text: raw }], false);
+                    continue;
+                  }
+                  inListPara = isListParagraphContent(nestedLm.rest, nestedLm.isIndentedCode);
+                }
+              } else {
+                const innerFence = matchOpenFence(inner);
+                if (innerFence) {
+                  inListPara = false;
+                  fence = { ...innerFence, containerListIndent: listIndent, inBlockquote: false };
+                  push(true, true, line, [{ isProtected: true, text: raw }], false);
+                  continue;
+                }
+                inListPara = !/^[ ]{0,3}#{1,6}(?:[ \t]|$)/.test(inner);
+              }
+            }
+          } else {
+            const interrupts =
+              THEMATIC_BREAK_RE.test(line) ||
+              /^[ ]{0,3}(?:<!--|#{1,6}(?:[ \t]|$)|>|`{3,}|~{3,}|(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$))/.test(line);
+            if (inListPara && !interrupts) {
+              handledInList = true;
+              topPara = false;
+            } else {
+              listIndent = 0;
+              inListPara = false;
+            }
+          }
+        }
+        if (!handledInList) {
+          if (topPara && SETEXT_UNDERLINE_RE.test(line)) {
+            topPara = false;
+          } else if (THEMATIC_BREAK_RE.test(line)) {
+            topPara = false;
+          } else {
+            const bq = line.match(/^[ ]{0,3}>[ ]?(.*)$/);
+            if (bq) {
+              topPara = false;
+              const bqFence = matchOpenFence(bq[1]);
+              if (bqFence) {
+                fence = { ...bqFence, containerListIndent: 0, inBlockquote: true };
+                push(true, true, line, [{ isProtected: true, text: raw }], false);
+                continue;
+              }
+            } else {
+              const lm = computeListMarker(line);
+              if (lm) {
+                topPara = false;
+                listIndent = lm.listIndent;
+                const inlineBq = !lm.isIndentedCode ? lm.rest.match(/^[ ]{0,3}>[ ]?(.*)$/) : null;
+                if (inlineBq) {
+                  inListPara = false;
+                  const bqFence = matchOpenFence(inlineBq[1]);
+                  if (bqFence) {
+                    fence = { ...bqFence, containerListIndent: listIndent, inBlockquote: true };
+                    push(true, true, line, [{ isProtected: true, text: raw }], false);
+                    continue;
+                  }
+                } else {
+                  const inlineFence = !lm.isIndentedCode ? matchOpenFence(lm.rest) : null;
+                  if (inlineFence) {
+                    inListPara = false;
+                    fence = { ...inlineFence, containerListIndent: listIndent, inBlockquote: false };
+                    push(true, true, line, [{ isProtected: true, text: raw }], false);
+                    continue;
+                  }
+                  inListPara = isListParagraphContent(lm.rest, lm.isIndentedCode);
+                }
+              } else {
+                const openFence = matchOpenFence(line);
+                if (openFence) {
+                  topPara = false;
+                  fence = { ...openFence, containerListIndent: 0, inBlockquote: false };
+                  push(true, true, line, [{ isProtected: true, text: raw }], false);
+                  continue;
+                }
+                topPara = !NON_PARAGRAPH_START_RE.test(line) && !/^(?:[ ]{4}|\t)/.test(line) && !/^[ ]{0,3}<!--/.test(line);
+              }
+            }
+          }
+        }
+      }
     }
     const startedInComment = inComment;
     const spans: MdSpan[] = [];
@@ -618,19 +813,110 @@ function walkMarkdownLines(text: string, skipFrontMatter = false, initialInComme
   return out;
 }
 
-function scanHandoverSections(markdown: string): Array<{ headingLower: string; headingStart: number; bodyStart: number; bodyEnd: number; body: string; bodyStartsInComment: boolean }> {
-  const spans: Array<{ headingLower: string; headingStart: number; bodyStart: number; bodyStartsInComment: boolean }> = [];
-  for (const info of walkMarkdownLines(markdown, true)) {
-    if (info.inFence || info.skipHeading) continue;
-    const heading = info.visible.match(/^##[ \t]+(.+)$/);
-    if (!heading) continue;
-    const cleaned = heading[1].replace(/[ \t]+#+[ \t]*$/, '').trim().replace(/\s+/g, ' ').toLowerCase();
-    if (cleaned) spans.push({ headingLower: cleaned, headingStart: info.start, bodyStart: info.end, bodyStartsInComment: info.endedInComment });
+function scanHandoverSections(markdown: string): Array<{ heading: string; headingLower: string; headingLine: number; headingStart: number; bodyStart: number; bodyEnd: number; body: string; bodyStartsInComment: boolean }> {
+  const lines = walkMarkdownLines(markdown, true);
+  const boundaries: Array<{ level: 1 | 2; heading: string; headingLower: string; headingLine: number; headingStart: number; bodyStart: number; bodyStartsInComment: boolean }> = [];
+  let paraStartIdx = -1;
+  let listIndent = 0;
+  let inListPara = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const info = lines[i];
+    const indent = leadingIndentCols(info.line);
+    if (info.inFence || info.skipHeading) {
+      if (info.inFence && listIndent > 0 && info.line.trim() && indent < listIndent) listIndent = 0;
+      paraStartIdx = -1;
+      inListPara = false;
+      continue;
+    }
+    const trimmed = info.visible.trim();
+    if (!trimmed) { paraStartIdx = -1; inListPara = false; continue; }
+
+    // Maintain CommonMark list container context across indented blocks AND wrapped lazy paragraph continuations.
+    if (listIndent > 0) {
+      if (indent >= listIndent) {
+        paraStartIdx = -1;
+        const stripped = stripLeadingCols(info.line, listIndent);
+        const nestedLm = computeListMarker(stripped);
+        if (nestedLm) inListPara = isListParagraphContent(nestedLm.rest, nestedLm.isIndentedCode);
+        else inListPara = !/^[ ]{0,3}(?:#{1,6}(?:[ \t]|$)|>)/.test(stripped) && !THEMATIC_BREAK_RE.test(stripped);
+        continue;
+      }
+      const interrupts =
+        THEMATIC_BREAK_RE.test(info.line) ||
+        /^[ ]{0,3}(?:<!--|#{1,6}(?:[ \t]|$)|>|(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$))/.test(info.line);
+      if (inListPara && !interrupts) {
+        paraStartIdx = -1;
+        continue;
+      }
+      listIndent = 0;
+      inListPara = false;
+    }
+
+    // CommonMark precedence: Setext underline (including single `-`) beats list marker when following a paragraph.
+    const setext = paraStartIdx >= 0 ? info.visible.match(SETEXT_UNDERLINE_RE) : null;
+    if (setext) {
+      const level = (setext[1][0] === '=' ? 1 : 2) as 1 | 2;
+      const heading = lines.slice(paraStartIdx, i).map((l) => l.visible.trim()).join(' ').replace(/\s+/g, ' ').trim();
+      if (heading) {
+        boundaries.push({
+          level, heading, headingLower: heading.toLowerCase(), headingLine: paraStartIdx + 1,
+          headingStart: lines[paraStartIdx].start, bodyStart: info.end, bodyStartsInComment: info.endedInComment,
+        });
+      }
+      paraStartIdx = -1;
+      continue;
+    }
+
+    // Thematic break (e.g. `- - -`, `---`, `***`) takes precedence over starting a list.
+    if (THEMATIC_BREAK_RE.test(info.visible)) {
+      paraStartIdx = -1;
+      continue;
+    }
+
+    const lm = computeListMarker(info.line);
+    if (lm) {
+      listIndent = lm.listIndent;
+      inListPara = isListParagraphContent(lm.rest, lm.isIndentedCode);
+      paraStartIdx = -1;
+      continue;
+    }
+
+    const heading = info.visible.match(/^[ ]{0,3}(#{1,2})[ \t]+(.+)$/);
+    if (heading) {
+      paraStartIdx = -1;
+      const level = heading[1].length as 1 | 2;
+      const cleaned = heading[2].replace(/[ \t]+#+[ \t]*$/, '').trim().replace(/\s+/g, ' ');
+      if (cleaned) {
+        boundaries.push({
+          level, heading: cleaned, headingLower: cleaned.toLowerCase(), headingLine: i + 1,
+          headingStart: info.start, bodyStart: info.end, bodyStartsInComment: info.endedInComment,
+        });
+      }
+      continue;
+    }
+    if (NON_PARAGRAPH_START_RE.test(info.visible)) { paraStartIdx = -1; continue; }
+    if (paraStartIdx < 0) {
+      if (/^(?:[ ]{4}|\t)/.test(info.line)) continue;
+      paraStartIdx = i;
+    }
   }
-  return spans.map((s, i) => {
-    const bodyEnd = i + 1 < spans.length ? spans[i + 1].headingStart : markdown.length;
-    return { ...s, bodyEnd, body: markdown.slice(s.bodyStart, bodyEnd) };
-  });
+  const sections: Array<{ heading: string; headingLower: string; headingLine: number; headingStart: number; bodyStart: number; bodyEnd: number; body: string; bodyStartsInComment: boolean }> = [];
+  for (let i = 0; i < boundaries.length; i += 1) {
+    const entry = boundaries[i];
+    if (entry.level !== 2) continue;
+    const bodyEnd = i + 1 < boundaries.length ? boundaries[i + 1].headingStart : markdown.length;
+    sections.push({
+      heading: entry.heading,
+      headingLower: entry.headingLower,
+      headingLine: entry.headingLine,
+      headingStart: entry.headingStart,
+      bodyStart: entry.bodyStart,
+      bodyEnd,
+      body: markdown.slice(entry.bodyStart, bodyEnd),
+      bodyStartsInComment: entry.bodyStartsInComment,
+    });
+  }
+  return sections;
 }
 
 function parseBulletSection(body: string, startInComment = false): string[] {
@@ -717,7 +1003,7 @@ function findWinningSectionSpan(content: string, aliases: readonly string[]): { 
     const idx = sections.map((s) => s.headingLower).lastIndexOf(alias);
     if (idx >= 0) {
       const s = sections[idx];
-      return { bodyStart: s.bodyStart, bodyEnd: s.bodyEnd, isLast: idx === sections.length - 1, needsLeadingEol: !content.slice(s.headingStart, s.bodyStart).endsWith('\n'), bodyStartsInComment: s.bodyStartsInComment };
+      return { bodyStart: s.bodyStart, bodyEnd: s.bodyEnd, isLast: s.bodyEnd >= content.length, needsLeadingEol: !content.slice(s.headingStart, s.bodyStart).endsWith('\n'), bodyStartsInComment: s.bodyStartsInComment };
     }
   }
   return null;
@@ -850,11 +1136,13 @@ function summarizeOutputTail(stdout: string, stderr: string): string {
   return redacted.length <= MAX_CHECK_TAIL_CHARS ? redacted : `…${redacted.slice(-(MAX_CHECK_TAIL_CHARS - 1)).trimStart()}`;
 }
 
-function checkSlug(command: string, argv: string[], branch: string | null, relCwd: string): string {
-  const branchPart = branch ? sanitizeBranchSlug(branch) : 'main';
-  const cwdPart = relCwd !== '.' ? `${slugifySegment(relCwd, 24)}-` : '';
+function checkSlug(command: string, argv: string[], branch: string | null, displayRelCwd: string, rawRelCwd: string, prefixOverride?: string): string {
+  const branchPart = prefixOverride ?? (branch ? sanitizeBranchSlug(branch) : 'main');
+  // Build readable filename prefix from the redacted display cwd; digest the full lossless relative cwd.
+  const cwdPart = displayRelCwd !== '.' ? `${slugifySegment(displayRelCwd, 24)}-` : '';
   const cmdPart = slugifySegment(command, 40);
-  const hash = createHash('sha256').update(`${relCwd}\0${argv.join('\0')}`, 'utf8').digest('hex').slice(0, 8);
+  const hashInput = prefixOverride ? `${prefixOverride}\0${rawRelCwd}\0${argv.join('\0')}` : `${rawRelCwd}\0${argv.join('\0')}`;
+  const hash = createHash('sha256').update(hashInput, 'utf8').digest('hex').slice(0, 8);
   return `${branchPart}--${cwdPart}${cmdPart}-${hash}`;
 }
 
@@ -864,12 +1152,16 @@ function safeReplayArgv(commandArgs: string[]): string[] | null {
   return total <= MAX_REPLAY_ARGV_CHARS ? [...commandArgs] : null;
 }
 
-function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; lossless: boolean } {
-  const rel = toGitPath(relative(realPathSafe(absRoot), realPathSafe(execCwd)));
-  if (!rel || rel === '.') return { cwd: '.', lossless: true };
-  if (rel.startsWith('..') || /^[A-Za-z]:/.test(rel)) return { cwd: '.', lossless: false };
+function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; rawRel: string; lossless: boolean } {
+  const rawRelative = relative(realPathSafe(absRoot), realPathSafe(execCwd));
+  const rel = toGitPath(rawRelative);
+  if (!rel || rel === '.') return { cwd: '.', rawRel: '.', lossless: true };
+  // Reject only true parent escapes (`..` or `../...`) or host-platform absolute paths (e.g. cross-drive on Windows).
+  if (rel === '..' || rel.startsWith('../') || isAbsolute(rawRelative) || (process.platform === 'win32' && /^[A-Za-z]:/.test(rel))) {
+    return { cwd: '.', rawRel: '.', lossless: false };
+  }
   const display = redactPacketText(rel, 120);
-  return { cwd: display, lossless: display === rel && !/[\r\n\0]/.test(rel) };
+  return { cwd: display, rawRel: rel, lossless: display === rel && !/[\r\n\0]/.test(rel) };
 }
 
 function ensureOscStateIgnored(root: string): void {
@@ -882,6 +1174,74 @@ function ensureOscStateIgnored(root: string): void {
   writeFileSync(ignorePath, current ? `${current.replace(/\s*$/, '')}\nstate/\n` : 'state/\n', 'utf8');
 }
 
+function quoteWindowsCmdChunk(chunk: string): string {
+  if (!chunk) return '';
+  if (!chunk.includes('"')) return `"${chunk.replace(/(\\+)$/, '$1$1')}"`;
+  const quoted = `"${chunk.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  let out = '';
+  let inQuotes = false;
+  for (const ch of quoted) {
+    if (ch === '"') { inQuotes = !inQuotes; out += ch; continue; }
+    out += !inQuotes && /[()!^<>&|]/.test(ch) ? `^${ch}` : ch;
+  }
+  return out;
+}
+
+function escapeWindowsCmdArg(arg: string): string {
+  if (/[\r\n\0]/.test(arg)) throw new Error('Windows batch arguments cannot contain CR, LF, or NUL bytes.');
+  if (arg.length === 0) return '""';
+  // Exclude `=`, `,`, `;`, and whitespace from the unquoted set because cmd.exe splits batch %1/%2 on them.
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(arg)) return arg;
+  // Split around `%` and join with unquoted `^%` so cmd.exe never expands `%ENV%` while preserving
+  // &, |, <, >, (, ), ^ literally inside double quotes (zero empty `""` pairs).
+  if (arg.includes('%')) return arg.split('%').map(quoteWindowsCmdChunk).join('^%');
+  return quoteWindowsCmdChunk(arg);
+}
+
+export function resolveCheckCommand(
+  cmd: string,
+  args: string[],
+  env: { platform?: NodeJS.Platform; pathEnv?: string; pathExt?: string; comSpec?: string; execPath?: string; exists?: (p: string) => boolean } = {},
+): { command: string; argv: string[]; windowsVerbatim?: boolean } {
+  const platform = env.platform ?? process.platform;
+  if (platform !== 'win32') return { command: cmd, argv: args };
+  const exists = env.exists ?? existsSync;
+  const pathEnv = env.pathEnv ?? (process.env.PATH ?? process.env.Path ?? '');
+  const rawExts = (env.pathExt ?? process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
+    .split(';').map((e) => e.trim().toLowerCase()).filter(Boolean);
+  const pathExts = rawExts.length ? rawExts : ['.com', '.exe', '.bat', '.cmd'];
+  const joinWin = (dir: string, leaf: string) => `${dir.replace(/[\\/]+$/, '')}\\${leaf}`;
+  const hasSep = cmd.includes('\\') || cmd.includes('/');
+  const hasExt = /\.[a-z0-9]+$/i.test(cmd);
+
+  const findResolved = (): string | null => {
+    if (hasSep) {
+      if (hasExt) return exists(cmd) ? cmd : null;
+      for (const ext of pathExts) if (exists(`${cmd}${ext}`)) return `${cmd}${ext}`;
+      return null;
+    }
+    for (const dir of pathEnv.split(';').map((d) => d.trim()).filter(Boolean)) {
+      if (hasExt) {
+        const direct = joinWin(dir, cmd);
+        if (exists(direct)) return direct;
+      } else {
+        for (const ext of pathExts) {
+          const candidate = joinWin(dir, `${cmd}${ext}`);
+          if (exists(candidate)) return candidate;
+        }
+      }
+    }
+    return null;
+  };
+
+  const resolved = findResolved();
+  const target = resolved ?? cmd;
+  if (!/\.(?:cmd|bat)$/i.test(target)) return { command: resolved ?? cmd, argv: args };
+
+  const line = `"${[escapeWindowsCmdArg(target), ...args.map(escapeWindowsCmdArg)].join(' ')}"`;
+  return { command: env.comSpec || process.env.ComSpec || 'cmd.exe', argv: ['/d', '/s', '/c', line], windowsVerbatim: true };
+}
+
 export function runObservedCheck(
   root: string,
   commandArgs: string[],
@@ -892,7 +1252,7 @@ export function runObservedCheck(
   }
   const absRoot = resolve(root);
   const execCwd = options.cwd ? resolve(options.cwd) : absRoot;
-  const { cwd: relCwd, lossless: cwdLossless } = relativeCheckCwd(absRoot, execCwd);
+  const { cwd: relCwd, rawRel: rawRelCwd, lossless: cwdLossless } = relativeCheckCwd(absRoot, execCwd);
   const checksDir = join(absRoot, '.osc', 'state', 'checks');
   assertScaffoldWriteDestination(absRoot, join(checksDir, 'latest.json'), 'file');
   mkdirSync(checksDir, { recursive: true });
@@ -900,28 +1260,56 @@ export function runObservedCheck(
 
   const gitBefore = observeGitState(absRoot);
   const [cmd, ...args] = commandArgs;
+  const launched = resolveCheckCommand(cmd, args);
   const started = Date.now();
-  const result = spawnSync(cmd, args, {
+  const result = spawnSync(launched.command, launched.argv, {
     cwd: execCwd,
     encoding: 'utf8',
     shell: false,
+    windowsVerbatimArguments: launched.windowsVerbatim,
     maxBuffer: 8 * 1024 * 1024,
     timeout: options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS,
   });
   const durationMs = Math.max(0, Date.now() - started);
-  const exitCode = typeof result.status === 'number' ? result.status : 1;
+  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  const timedOut = errCode === 'ETIMEDOUT';
+  const failedByExec = Boolean(result.error || result.signal);
+  const exitCode = failedByExec
+    ? (timedOut ? 124 : (typeof result.status === 'number' && result.status !== 0 ? result.status : 1))
+    : (typeof result.status === 'number' ? result.status : 1);
+  const passed = !failedByExec && exitCode === 0;
   const stdout = result.stdout ?? '';
-  const stderr = [result.stderr ?? '', result.error ? result.error.message : ''].filter(Boolean).join('\n');
+  const execDiag = timedOut
+    ? `Command timed out (${errCode})`
+    : result.signal
+      ? `Command terminated by signal ${result.signal}`
+      : result.error
+        ? result.error.message
+        : '';
+  const stderr = [result.stderr ?? '', execDiag].filter(Boolean).join('\n');
 
   const gitAfter = observeGitState(absRoot);
   const isReady = (g: ObservedGitState) => g.is_git_repo && g.identity_ok !== false && g.observation_ok !== false;
   const bothReady = isReady(gitBefore) && isReady(gitAfter);
   const bothObserved = Boolean(bothReady && gitBefore.working_tree_fingerprint && gitAfter.working_tree_fingerprint);
+  const branchConflict = Boolean(
+    gitBefore.identity_ok === false ||
+    gitAfter.identity_ok === false ||
+    gitBefore.is_git_repo !== gitAfter.is_git_repo ||
+    (gitBefore.is_git_repo && normalizeBranch(gitBefore.branch) !== normalizeBranch(gitAfter.branch)),
+  );
+  const branchIdentity: CheckReceipt['branch_identity'] = branchConflict
+    ? 'unavailable'
+    : !gitBefore.is_git_repo
+      ? 'non_git'
+      : gitBefore.branch === null
+        ? 'detached'
+        : 'named';
   const mutatedDuringRun = Boolean(
-    bothReady &&
-    (gitBefore.branch !== gitAfter.branch ||
-      gitBefore.head_sha !== gitAfter.head_sha ||
-      (bothObserved && gitBefore.working_tree_fingerprint !== gitAfter.working_tree_fingerprint)),
+    branchConflict ||
+    (bothReady &&
+      (gitBefore.head_sha !== gitAfter.head_sha ||
+        (bothObserved && gitBefore.working_tree_fingerprint !== gitAfter.working_tree_fingerprint))),
   );
   const fingerprint = bothObserved ? gitBefore.working_tree_fingerprint : null;
   const nonHandoverFp = bothObserved && !mutatedDuringRun &&
@@ -930,29 +1318,36 @@ export function runObservedCheck(
     gitBefore.handover_scope_path === gitAfter.handover_scope_path
     ? gitBefore.non_handover_fingerprint
     : null;
-  const recordedBranch = gitAfter.identity_ok !== false ? gitAfter.branch : gitBefore.branch;
+  const recordedBranch = branchConflict ? null : gitAfter.branch;
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
-  const id = checkSlug(commandDisplay, commandArgs, recordedBranch, relCwd);
+  const slugPrefix = branchConflict ? 'conflict' : branchIdentity === 'non_git' ? 'non-git' : undefined;
+  const id = checkSlug(commandDisplay, commandArgs, recordedBranch, relCwd, rawRelCwd, slugPrefix);
 
   const receipt: CheckReceipt = {
     schema: CHECK_RECEIPT_SCHEMA, id, recorded_at: recordedAt, branch: recordedBranch, cwd: relCwd,
     command: commandDisplay, argv: commandArgs.map((part) => redactPacketText(part, 120)),
     replay_argv: cwdLossless ? safeReplayArgv(commandArgs) : null,
-    exit_code: exitCode, status: exitCode === 0 ? 'pass' : 'fail', duration_ms: durationMs,
+    exit_code: exitCode, status: passed ? 'pass' : 'fail', duration_ms: durationMs,
     head_sha: gitBefore.head_sha, head_short: gitBefore.head_short,
-    dirty_at_run: gitBefore.dirty_count > 0 || gitAfter.dirty_count > 0,
-    mutated_during_run: mutatedDuringRun, working_tree_fingerprint: fingerprint,
+    dirty_at_run: (gitBefore.dirty_count ?? 0) > 0 || (gitAfter.dirty_count ?? 0) > 0,
+    mutated_during_run: mutatedDuringRun,
+    ...(branchConflict ? { branch_conflict: true } : {}),
+    branch_identity: branchIdentity,
+    working_tree_fingerprint: fingerprint,
     fingerprint_scope_version: FINGERPRINT_SCOPE_VERSION,
     handover_scope_path: gitBefore.handover_scope_path ?? null, handover_scope_branch: gitBefore.branch,
     non_handover_fingerprint: nonHandoverFp, output_tail: summarizeOutputTail(stdout, stderr),
   };
 
+  const receiptRel = `.osc/state/checks/${id}.json`;
+  const latestRel = '.osc/state/checks/latest.json';
   const receiptFile = join(checksDir, `${id}.json`);
   const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
   assertScaffoldWriteDestination(absRoot, receiptFile, 'file');
-  writeFileSync(receiptFile, serialized, 'utf8');
-  writeFileSync(join(checksDir, 'latest.json'), serialized, 'utf8');
+  writeFileUnder(absRoot, receiptRel, serialized, 'check receipt');
+  assertScaffoldWriteDestination(absRoot, join(checksDir, 'latest.json'), 'file');
+  writeFileUnder(absRoot, latestRel, serialized, 'latest check receipt');
 
   return { receipt, receiptPath: toGitPath(relative(absRoot, receiptFile)), stdout, stderr };
 }
@@ -970,8 +1365,9 @@ export function evaluateCheckReceipt(receipt: CheckReceipt, currentGit: Observed
     return out('stale', 'branch_mismatch', `recorded on ${receiptBranch ?? 'detached HEAD'} while checkout is ${currentBranch ?? 'detached HEAD'}`);
   }
   if (receipt.mutated_during_run) return out('stale', 'mutated_during_run', 'working tree changed while check was running');
-  if (receipt.head_sha && currentGit.head_sha && receipt.head_sha !== currentGit.head_sha) {
-    return out('stale', 'head_moved', `HEAD moved from ${receipt.head_short ?? receipt.head_sha.slice(0, 7)} to ${currentGit.head_short ?? currentGit.head_sha.slice(0, 7)}`);
+  if (typeof receipt.head_sha === 'string' && receipt.head_sha && currentGit.head_sha && receipt.head_sha !== currentGit.head_sha) {
+    const fromShort = typeof receipt.head_short === 'string' && receipt.head_short ? receipt.head_short : receipt.head_sha.slice(0, 7);
+    return out('stale', 'head_moved', `HEAD moved from ${fromShort} to ${currentGit.head_short ?? currentGit.head_sha.slice(0, 7)}`);
   }
   if (
     currentGit.observation_ok === false ||
@@ -991,7 +1387,46 @@ export function evaluateCheckReceipt(receipt: CheckReceipt, currentGit: Observed
   return out('stale', 'changed', 'Git-visible snapshot changed since run');
 }
 
-export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState): EvaluatedCheckReceipt[] {
+function isValidCheckReceipt(value: unknown): value is CheckReceipt {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Partial<CheckReceipt>;
+  const optStrOrNull = (v: unknown) => v === undefined || v === null || typeof v === 'string';
+  const statusConsistent =
+    (r.status === 'pass' && r.exit_code === 0) ||
+    (r.status === 'fail' && typeof r.exit_code === 'number' && Number.isFinite(r.exit_code) && r.exit_code !== 0);
+  const validIdentity =
+    r.branch_identity === undefined ||
+    r.branch_identity === 'named' ||
+    r.branch_identity === 'detached' ||
+    r.branch_identity === 'non_git' ||
+    r.branch_identity === 'unavailable';
+  return (
+    r.schema === CHECK_RECEIPT_SCHEMA &&
+    typeof r.command === 'string' && r.command.length > 0 &&
+    typeof r.recorded_at === 'string' && r.recorded_at.length > 0 &&
+    statusConsistent &&
+    validIdentity &&
+    (r.duration_ms === undefined || (typeof r.duration_ms === 'number' && Number.isFinite(r.duration_ms) && r.duration_ms >= 0)) &&
+    (r.cwd === undefined || typeof r.cwd === 'string') &&
+    (r.output_tail === undefined || typeof r.output_tail === 'string') &&
+    (r.mutated_during_run === undefined || typeof r.mutated_during_run === 'boolean') &&
+    (r.branch_conflict === undefined || typeof r.branch_conflict === 'boolean') &&
+    (r.fingerprint_scope_version === undefined || (typeof r.fingerprint_scope_version === 'number' && Number.isInteger(r.fingerprint_scope_version))) &&
+    optStrOrNull(r.branch) &&
+    optStrOrNull(r.handover_scope_branch) &&
+    optStrOrNull(r.handover_scope_path) &&
+    optStrOrNull(r.head_sha) &&
+    optStrOrNull(r.head_short) &&
+    optStrOrNull(r.working_tree_fingerprint) &&
+    optStrOrNull(r.non_handover_fingerprint)
+  );
+}
+
+export function evaluateCheckReceipts(
+  root: string,
+  gitState?: ObservedGitState,
+  options?: { limit?: number; diagnostics?: string[] },
+): EvaluatedCheckReceipt[] {
   const absRoot = resolve(root);
   const checksDir = join(absRoot, '.osc', 'state', 'checks');
   if (!isContained(absRoot, checksDir, 'dir')) return [];
@@ -1005,17 +1440,85 @@ export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState)
     const full = join(checksDir, name);
     if (!isContained(absRoot, full, 'file')) continue;
     try {
-      const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<CheckReceipt>;
-      if (parsed.schema !== CHECK_RECEIPT_SCHEMA || typeof parsed.command !== 'string') continue;
-      if (currentGit.is_git_repo && normalizeBranch(parsed.branch) !== currentBranch) continue;
+      const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+      if (!isValidCheckReceipt(parsed)) {
+        options?.diagnostics?.push(`Skipped damaged check receipt: ${name}`);
+        continue;
+      }
+      if (parsed.branch_conflict || parsed.branch_identity === 'unavailable') continue;
+      const receiptBranch = normalizeBranch(parsed.branch);
+      const scopeBranch = parsed.handover_scope_branch === undefined ? receiptBranch : normalizeBranch(parsed.handover_scope_branch);
+      const hasRecordedCommit = typeof parsed.head_sha === 'string' && GIT_OID_PATTERN.test(parsed.head_sha);
+      if (currentGit.is_git_repo) {
+        if (parsed.branch_identity === 'non_git') continue;
+        // Legacy v0.37 null-branch receipts without branch_identity require a recorded commit OID to qualify for detached HEAD.
+        if (currentBranch === null && parsed.branch_identity === undefined && !hasRecordedCommit) continue;
+        if (receiptBranch !== currentBranch || scopeBranch !== currentBranch) continue;
+      } else {
+        // Outside Git, exclude named-branch and detached-HEAD receipts copied from a Git checkout.
+        if (parsed.branch_identity === 'named' || parsed.branch_identity === 'detached' || receiptBranch !== null || scopeBranch !== null || hasRecordedCommit) continue;
+      }
       receipts.push({
-        ...(parsed as CheckReceipt),
+        ...parsed,
+        branch: receiptBranch,
         cwd: typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : '.',
+        duration_ms: typeof parsed.duration_ms === 'number' ? parsed.duration_ms : 0,
+        output_tail: typeof parsed.output_tail === 'string' ? parsed.output_tail : '',
         replay_argv: Array.isArray(parsed.replay_argv) && parsed.replay_argv.every((v) => typeof v === 'string') ? parsed.replay_argv : null,
       });
-    } catch { continue; }
+    } catch {
+      options?.diagnostics?.push(`Skipped unreadable check receipt: ${name}`);
+      continue;
+    }
   }
 
   receipts.sort((a, b) => b.recorded_at.localeCompare(a.recorded_at));
-  return receipts.slice(0, 6).map((receipt) => evaluateCheckReceipt(receipt, currentGit));
+  const limit = options?.limit ?? 6;
+  const selected = Number.isFinite(limit) ? receipts.slice(0, limit) : receipts;
+  return selected.map((receipt) => evaluateCheckReceipt(receipt, currentGit));
+}
+
+function isRegularFsEntry(path: string, kind: 'file' | 'dir'): boolean {
+  try {
+    const st = lstatSync(path);
+    return kind === 'file' ? st.isFile() : st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function findScaffoldRoot(start = process.cwd()): string | null {
+  let current = resolve(start);
+  while (true) {
+    const oscDir = join(current, '.osc');
+    if (isRegularFsEntry(oscDir, 'dir')) {
+      if (
+        isRegularFsEntry(join(oscDir, 'context.md'), 'file') ||
+        isRegularFsEntry(join(oscDir, 'handover.md'), 'file') ||
+        isRegularFsEntry(join(oscDir, 'shifts'), 'dir') ||
+        isRegularFsEntry(join(oscDir, 'plans'), 'dir')
+      ) {
+        return current;
+      }
+    }
+    // Never walk across an independent Git checkout or worktree boundary.
+    if (existsSync(join(current, '.git'))) return null;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+export interface ParsedMarkdownSection {
+  heading: string;
+  body: string;
+  line: number;
+}
+
+export function parseMarkdownSections(markdown: string): ParsedMarkdownSection[] {
+  return scanHandoverSections(markdown).map((section) => ({
+    heading: section.heading,
+    line: section.headingLine,
+    body: section.body.trim(),
+  }));
 }

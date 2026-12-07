@@ -57,7 +57,7 @@ describe('claude-code parser', () => {
     });
     expect(runtime.tokenTotal).toBe(2800 + 870 + 4000 + 10400);
     expect(o.tool_calls).toEqual({ Read: 1, Edit: 1, Bash: 1 });
-    expect(o.files_touched).toEqual(['/repo/src/fetch.ts']);
+    expect(o.files_touched).toEqual(['src/fetch.ts']);
     expect(o.started_at).toBe('2026-06-13T10:00:00.000Z');
     expect(o.ended_at).toBe('2026-06-13T10:00:20.000Z');
     expect(o.final_message_claim_words).toEqual(['complete']);
@@ -97,7 +97,7 @@ describe('codex parser', () => {
     expect(runtime.tokenTotal).toBe(5750);
     expect(o.tool_calls.shell).toBe(1);
     expect(o.tool_calls['mcp:open_scaffold.get_handoff']).toBe(1);
-    expect(o.files_touched).toEqual(['/repo/src/helper.ts']);
+    expect(o.files_touched).toEqual(['src/helper.ts']);
     expect(o.final_message_claim_words).toEqual(['done']);
     expect(o.started_at).toBe('2026-06-13T11:00:00.000Z');
     expect(o.ended_at).toBe('2026-06-13T11:00:12.000Z');
@@ -113,6 +113,696 @@ describe('codex parser', () => {
     expect(o.usage.input_tokens).toBeNull();
     expect((record.record.runtime as Record<string, any>).tokenTotal).toBeNull();
     expect(o.notes.some((note: string) => note.includes('no codex token_count event found'))).toBe(true);
+  });
+
+  it('extracts real inner tool names and workspace-relative patched files from Codex 0.146 custom_tool_call exec scripts', () => {
+    const rawText = [
+      JSON.stringify({ timestamp: '2026-12-07T16:35:29.399Z', type: 'session_meta', payload: { id: 'codex-0146', cwd: '/tmp/work/ledger-svc', cli_version: '0.146.0' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:35:30.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          name: 'exec',
+          input: 'const p = await tools.update_plan({plan:[]});\nconst r = await tools.exec_command({cmd:"git status"});\ntext(r.output);',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:36:10.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_exec_patch_1',
+          name: 'exec',
+          input:
+            'const patch = "*** Begin Patch\\n*** Update File: /tmp/work/ledger-svc/src/ledger.mjs\\n@@\\n+const fake = tools.not_a_real_call();\\n*** Update File: /tmp/work/ledger-svc/test/ledger.test.mjs\\n@@\\n+ok();\\n*** Add File: /tmp/work/ledger-svc/MR_DESCRIPTION.md\\n+# Notes\\n*** End Patch";\ntext(await tools.apply_patch(patch));',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:36:11.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_exec_patch_1',
+          output: [{ type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' }, { type: 'input_text', text: '{}' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:36:40.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call_direct_patch_2',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n*** Delete File: /tmp/work/ledger-svc/old.mjs\n*** Move to: /tmp/work/ledger-svc/src/moved.mjs\n*** End Patch',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:36:41.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call_direct_patch_2',
+          output: '{"status":"ok"}',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T16:36:50.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          name: 'custom_reader',
+          input: JSON.stringify({ file_path: '/Users/alice/private/secret.txt' }),
+        },
+      }),
+    ].join('\n');
+
+    const result = captureRecord({ transcriptPath: 'codex-0146.jsonl', detect: true, rawText });
+    expect(result.format).toBe('codex');
+    const o = result.record.observed as Record<string, any>;
+    expect(o.tool_calls).toEqual({
+      update_plan: 1,
+      exec_command: 1,
+      apply_patch: 2,
+      custom_reader: 1,
+    });
+    expect(o.tool_calls.custom_tool_call).toBeUndefined();
+    expect(o.tool_calls.not_a_real_call).toBeUndefined();
+    expect(o.files_touched).toEqual([
+      '/[local-path-redacted]',
+      'MR_DESCRIPTION.md',
+      'old.mjs',
+      'src/ledger.mjs',
+      'src/moved.mjs',
+      'test/ledger.test.mjs',
+    ]);
+
+    const trust = buildAmbientTrustReport(result.record, 'codex-0146.json');
+    expect(trust.transcript_observed.tool_census).toEqual([
+      { name: 'apply_patch', count: 2 },
+      { name: 'custom_reader', count: 1 },
+      { name: 'exec_command', count: 1 },
+      { name: 'update_plan', count: 1 },
+    ]);
+    expect(trust.transcript_observed.files_touched.samples).toEqual([
+      'MR_DESCRIPTION.md',
+      'old.mjs',
+      'src/ledger.mjs',
+      'src/moved.mjs',
+      'test/ledger.test.mjs',
+    ]);
+    expect(trust.transcript_observed.files_touched.redacted_local_path_count).toBe(1);
+    expect(o.notes).toContain('codex exec custom_tool_call inner tool counts inferred from exec source text.');
+  });
+
+  it('enforces Windows/POSIX workspace containment, preserves apostrophe/backslash filenames, parses comments/templates, and omits printed or failed patches', () => {
+    const rawText = [
+      JSON.stringify({ timestamp: '2026-12-07T16:40:00.000Z', type: 'session_meta', payload: { id: 'codex-hardening', cwd: 'D:\\work\\ledger', cli_version: '0.146.0' } }),
+      // Commented tool call ignored; template-literal interpolation counted; printed patch example NOT treated as touched file
+      JSON.stringify({
+        timestamp: '2026-12-07T16:40:05.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-1',
+          name: 'exec',
+          input:
+            '// tools.update_plan({plan:[]});\n' +
+            '/* tools.ignored_block(); */\n' +
+            'console.log("*** Begin Patch\\n*** Add File: D:\\\\work\\\\ledger\\\\printed-example.md\\n*** End Patch");\n' +
+            'const msg = `out=${await tools.exec_command({cmd:"npm test"})}`;\n',
+        },
+      }),
+      // Successful apply_patch with apostrophe filename, \new path segment, external C: drive path, and parent traversal
+      JSON.stringify({
+        timestamp: '2026-12-07T16:40:10.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-2',
+          name: 'exec',
+          input:
+            'const p = "*** Begin Patch\\n*** Update File: D:\\\\work\\\\ledger\\\\docs\\\\O\'Brien.md\\n*** Add File: D:\\\\work\\\\ledger\\\\src\\\\new\\\\file.ts\\n*** Update File: C:\\\\corp\\\\secret.pem\\n*** Update File: ..\\\\..\\\\outside.txt\\n*** End Patch";\n' +
+            'text(await tools.apply_patch(p));',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T16:40:11.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-2', output: '{"status":"ok"}' } }),
+      // Direct apply_patch that FAILS -> must be omitted from confirmed files_touched
+      JSON.stringify({
+        timestamp: '2026-12-07T16:40:15.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-3',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n*** Update File: D:\\work\\ledger\\missing-file.ts\n*** End Patch',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T16:40:16.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-3', output: 'apply_patch verification failed: No such file' } }),
+    ].join('\n');
+
+    const result = captureRecord({ transcriptPath: 'codex-win.jsonl', detect: true, rawText });
+    const o = result.record.observed as Record<string, any>;
+    expect(o.tool_calls).toEqual({ exec_command: 1, apply_patch: 2 });
+    expect(o.tool_calls.update_plan).toBeUndefined();
+    expect(o.tool_calls.ignored_block).toBeUndefined();
+    expect(o.files_touched).toEqual(['/[local-path-redacted]', '/[local-path-redacted]', "docs/O'Brien.md", 'src/new/file.ts']);
+    expect(o.notes).toContain('omitted failed apply_patch target(s) from files_touched.');
+
+    // Verifier independently suppresses drive-qualified Windows paths if fed directly
+    const directTrust = buildAmbientTrustReport(
+      {
+        ...result.record,
+        observed: { ...o, files_touched: ["docs/O'Brien.md", 'C:/corp/keys.pem', 'D:\\work\\outside.txt'] },
+      },
+      'direct-win.json',
+    );
+    expect(directTrust.transcript_observed.files_touched.samples).toEqual(["docs/O'Brien.md"]);
+    expect(directTrust.transcript_observed.files_touched.suppressed_count).toBe(2);
+  });
+
+  it('redacts drive-rooted and absent-cwd absolute paths, preserves UNC workspace & distinct counts, distinguishes interrupted/nested patches, and handles regexes & variable reassignment', () => {
+    // 1. Drive-rooted \team\outside.md and drive-relative D:outside.md under D:/work/sample are redacted;
+    //    drive-rooted \work\sample\src\inside.ts resolves inside workspace
+    const winDriveRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:00:00.000Z', type: 'session_meta', payload: { id: 'win-root', cwd: 'D:/work/sample' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:00:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-win-1',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n*** Update File: \\team\\outside.md\n*** Update File: D:relative-other.md\n*** Update File: \\work\\sample\\src\\inside.ts\n*** End Patch',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:00:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-win-1', output: 'ok' } }),
+    ].join('\n');
+    const winRes = captureRecord({ transcriptPath: 'win-root.jsonl', format: 'codex', rawText: winDriveRaw });
+    const winObs = winRes.record.observed as Record<string, any>;
+    expect(winObs.files_touched).toEqual(['/[local-path-redacted]', '/[local-path-redacted]', 'src/inside.ts']);
+    const winTrust = buildAmbientTrustReport(winRes.record, 'win-root.json');
+    expect(winTrust.transcript_observed.files_touched.samples).toEqual(['src/inside.ts']);
+    expect(winTrust.transcript_observed.files_touched.redacted_local_path_count).toBe(2);
+
+    // 2. Absent cwd redacts absolute paths (like /mnt/project-fixture/item.md) instead of storing verbatim
+    const noCwdRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:01:00.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'c-nc-1', arguments: JSON.stringify({ file_path: '/mnt/project-fixture/item.md' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:01:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'c-nc-2', arguments: JSON.stringify({ file_path: '/mnt/project-fixture/second.md' }) } }),
+    ].join('\n');
+    const noCwdRes = captureRecord({ transcriptPath: 'no-cwd.jsonl', format: 'codex', rawText: noCwdRaw });
+    const noCwdObs = noCwdRes.record.observed as Record<string, any>;
+    expect(noCwdObs.files_touched).toEqual(['/[local-path-redacted]', '/[local-path-redacted]']);
+    expect(JSON.stringify(noCwdRes.record)).not.toContain('project-fixture');
+
+    // 3. Same-workspace UNC files stay distinct & relative; external UNC files keep distinct counts; POSIX backslashes stay literal
+    const uncRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:02:00.000Z', type: 'session_meta', payload: { id: 'unc-ws', cwd: '\\\\fileserver\\eng\\repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:02:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'u1', arguments: JSON.stringify({ file_path: '\\\\fileserver\\eng\\repo\\src\\a.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:02:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'u2', arguments: JSON.stringify({ file_path: '\\\\fileserver\\eng\\repo\\src\\b.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:02:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'u3', arguments: JSON.stringify({ file_path: '\\\\other\\share\\x.txt' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:02:04.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'u4', arguments: JSON.stringify({ file_path: '\\\\other\\share\\y.txt' }) } }),
+    ].join('\n');
+    const uncObs = captureRecord({ transcriptPath: 'unc.jsonl', format: 'codex', rawText: uncRaw }).record.observed as Record<string, any>;
+    expect(uncObs.files_touched).toEqual(['/[local-path-redacted]', '/[local-path-redacted]', 'src/a.ts', 'src/b.ts']);
+
+    const posixBsRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:02:10.000Z', type: 'session_meta', payload: { id: 'posix-bs', cwd: '/work/repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:02:11.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'p1', arguments: JSON.stringify({ file_path: 'dir/file\\literal.md' }) } }),
+    ].join('\n');
+    const posixBsObs = captureRecord({ transcriptPath: 'posix-bs.jsonl', format: 'codex', rawText: posixBsRaw }).record.observed as Record<string, any>;
+    expect(posixBsObs.files_touched).toEqual(['dir/file\\literal.md']);
+
+    // 4. Interrupted patch (no output) is NOT reported as confirmed; multi-step failed exec preserves explicit confirmed output and marks ambiguous patch unknown
+    const patchStatesRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:03:00.000Z', type: 'session_meta', payload: { id: 'patch-states', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:03:01.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'call-interrupted', name: 'apply_patch', input: '*** Begin Patch\n*** Add File: /repo/never-confirmed.md\n+x\n*** End Patch' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:03:02.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-multi-confirm',
+          name: 'exec',
+          input: 'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/confirmed-first.md\\n*** End Patch"));\nawait tools.exec_command({cmd:"false"});',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:03:03.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'call-multi-confirm',
+          output: [{ type: 'input_text', text: 'Script failed\nSuccess. Updated the following files:\nM /repo/confirmed-first.md\nError: command exited 1' }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:03:04.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-multi-ambig',
+          name: 'exec',
+          input: 'await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/ambiguous.md\\n*** End Patch");\nawait tools.exec_command({cmd:"false"});',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:03:05.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call_output', call_id: 'call-multi-ambig', output: [{ type: 'input_text', text: 'Error: command exited 1' }] },
+      }),
+    ].join('\n');
+    const patchRes = captureRecord({ transcriptPath: 'patch-states.jsonl', format: 'codex', rawText: patchStatesRaw });
+    const patchObs = patchRes.record.observed as Record<string, any>;
+    expect(patchObs.files_touched).toEqual(['confirmed-first.md']);
+    expect(patchObs.patch_outcomes).toEqual({ attempted: 3, confirmed: 1, failed: 0, unknown: 2 });
+    const patchTrust = buildAmbientTrustReport(patchRes.record, 'patch-states.json');
+    expect(patchTrust.transcript_observed.tool_count_fidelity).toBe('inferred_from_exec_source');
+    expect(patchTrust.transcript_observed.fidelity_notes).toContain('tool-counts-inferred-from-exec-source');
+    expect(patchTrust.transcript_observed.fidelity_notes).toContain('patch-edits-unconfirmed=2');
+    expect(patchTrust.transcript_observed.patch_outcomes).toEqual({ attempted: 3, confirmed: 1, failed: 0, unknown: 2 });
+
+    // 5. JS regex literals do not emit phantom calls; reassigned/dynamic patch variables never keep stale targets
+    const jsEdgeRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:04:00.000Z', type: 'session_meta', payload: { id: 'js-edge', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:04:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'call-js-1',
+          name: 'exec',
+          input:
+            'const re = /tools\\.apply_patch\\(/g;\n' +
+            'let p = "*** Begin Patch\\n*** Update File: /repo/old.md\\n*** End Patch";\n' +
+            'p = "*** Begin Patch\\n*** Update File: /repo/new.md\\n*** End Patch";\n' +
+            'await tools.apply_patch(p);\n' +
+            'let dyn = "*** Begin Patch\\n*** Update File: /repo/stale.md\\n*** End Patch";\n' +
+            'dyn = computePatch();\n' +
+            'await tools.apply_patch(dyn);\n',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:04:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'call-js-1', output: 'ok' } }),
+    ].join('\n');
+    const jsObs = captureRecord({ transcriptPath: 'js-edge.jsonl', format: 'codex', rawText: jsEdgeRaw }).record.observed as Record<string, any>;
+    expect(jsObs.tool_calls).toEqual({ apply_patch: 2 });
+    expect(jsObs.files_touched).toEqual(['new.md']);
+
+    // 6. Yielded exec + wait failure, direct aborted/ambiguous responses, absent-cwd Windows traversal,
+    //    turn cwd changes, Windows case deduplication, and verifier fidelity/totals enforcement
+    const yieldAbortRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:05:00.000Z', type: 'session_meta', payload: { id: 'yield-abort', cwd: '/repo' } }),
+      // Exec yields cell-fail, later wait reports apply_patch verification failed
+      JSON.stringify({
+        timestamp: '2026-12-07T17:05:01.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'cy-1', name: 'exec', input: 'await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/yielded-fail.md\\n*** End Patch");' },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'cy-1', output: 'Script yielded (cell_id: cell-fail)' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:03.000Z', type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'cw-1', name: 'wait', input: JSON.stringify({ cell_id: 'cell-fail' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'cw-1', output: 'apply_patch verification failed: mismatch' } }),
+      // Exec yields cell-ok, later wait confirms Script completed
+      JSON.stringify({
+        timestamp: '2026-12-07T17:05:05.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'cy-2', name: 'exec', input: 'await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/yielded-ok.md\\n*** End Patch");' },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:06.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'cy-2', output: '{"status":"yielded","cell_id":"cell-ok"}' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:07.000Z', type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'cw-2', name: 'wait', input: '{"cell_id":"cell-ok"}' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:05:08.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call_output', call_id: 'cw-2', output: [{ type: 'input_text', text: 'Script completed\nWall time 0.1s\nOutput:\n' }, { type: 'input_text', text: '{}' }] },
+      }),
+      // Direct apply_patch aborted -> failed; ambiguous prose -> unknown
+      JSON.stringify({
+        timestamp: '2026-12-07T17:05:09.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'ca-1', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: /repo/aborted.md\n*** End Patch' },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:10.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'ca-1', output: 'aborted' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:05:11.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'cu-1', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: /repo/queued.md\n*** End Patch' },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T17:05:12.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'cu-1', output: 'queued for later review' } }),
+    ].join('\n');
+    const yaRes = captureRecord({ transcriptPath: 'yield-abort.jsonl', format: 'codex', rawText: yieldAbortRaw });
+    const yaObs = yaRes.record.observed as Record<string, any>;
+    expect(yaObs.files_touched).toEqual(['yielded-ok.md']);
+    expect(yaObs.patch_outcomes).toEqual({ attempted: 4, confirmed: 1, failed: 2, unknown: 1 });
+
+    // Windows parent traversal when cwd is absent is redacted in raw capture
+    const winTravNoCwd = captureRecord({
+      transcriptPath: 'win-trav-nocwd.jsonl',
+      format: 'codex',
+      rawText: JSON.stringify({ timestamp: '2026-12-07T17:06:00.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'wt1', arguments: JSON.stringify({ file_path: '..\\team\\outside.md' }) } }),
+    });
+    expect((winTravNoCwd.record.observed as Record<string, any>).files_touched).toEqual(['/[local-path-redacted]']);
+    expect(JSON.stringify(winTravNoCwd.record)).not.toContain('outside.md');
+
+    // Same relative filename across changing turn cwds stays distinct (count=2); Windows casing variants deduplicate (count=1)
+    const cwdChangeRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:07:00.000Z', type: 'session_meta', payload: { id: 'cwd-change', cwd: '/repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:07:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'cc1', arguments: JSON.stringify({ file_path: 'README.md' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:07:02.000Z', type: 'turn_context', payload: { cwd: '/repo/packages/api' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:07:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'cc2', arguments: JSON.stringify({ file_path: 'README.md' }) } }),
+    ].join('\n');
+    expect((captureRecord({ transcriptPath: 'cwd-change.jsonl', format: 'codex', rawText: cwdChangeRaw }).record.observed as Record<string, any>).files_touched).toEqual([
+      'README.md',
+      'packages/api/README.md',
+    ]);
+
+    const winCaseRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:07:10.000Z', type: 'session_meta', payload: { id: 'win-case', cwd: 'D:\\work\\repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:07:11.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'wc1', arguments: JSON.stringify({ file_path: 'D:\\work\\repo\\SRC\\App.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:07:12.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'wc2', arguments: JSON.stringify({ file_path: 'src\\app.ts' }) } }),
+    ].join('\n');
+    expect((captureRecord({ transcriptPath: 'win-case.jsonl', format: 'codex', rawText: winCaseRaw }).record.observed as Record<string, any>).files_touched).toHaveLength(1);
+
+    // jsonl-generic and missing fidelity report unavailable; contradictory patch_outcomes totals fail verification
+    const genericCaptured = captureRecord({ transcriptPath: genericFixture, format: 'jsonl-generic' });
+    expect(buildAmbientTrustReport(genericCaptured.record, 'generic.json').transcript_observed.tool_count_fidelity).toBe('unavailable');
+    const missingFidRecord = structuredClone(yaRes.record) as Record<string, any>;
+    delete missingFidRecord.observed.tool_count_fidelity;
+    expect(buildAmbientTrustReport(missingFidRecord, 'no-fid.json').transcript_observed.tool_count_fidelity).toBe('unavailable');
+
+    const badTotalsRecord = structuredClone(yaRes.record) as Record<string, any>;
+    badTotalsRecord.observed.patch_outcomes = { attempted: 1, confirmed: 2, failed: 1, unknown: 0 };
+    expect(() => buildAmbientTrustReport(badTotalsRecord, 'bad-totals.json')).toThrow(/confirmed \+ failed \+ unknown must equal attempted/i);
+
+    // 7. Conditional exec branch skips unexecuted patch & recovers dynamically named file from output;
+    //    multi-chunk yielded exec accumulates patch 1 success and patch 2 failure across chunks
+    const condRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:08:00.000Z', type: 'session_meta', payload: { id: 'cond-exec', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:08:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-cond',
+          name: 'exec',
+          input:
+            'if (false) { await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/skipped.md\\n*** End Patch"); }\n' +
+            'else { await tools.apply_patch(makeDynamicPatch()); }\n',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:08:02.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'c-cond',
+          output: [{ type: 'input_text', text: 'Script completed\nSuccess. Updated the following files:\nM /repo/actual.md\nA /repo/dynamic.md\n' }],
+        },
+      }),
+    ].join('\n');
+    const condObs = captureRecord({ transcriptPath: 'cond-exec.jsonl', format: 'codex', rawText: condRaw }).record.observed as Record<string, any>;
+    expect(condObs.files_touched).toEqual(['actual.md', 'dynamic.md']);
+    expect(condObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 1, failed: 0, unknown: 1 });
+
+    const multiYieldRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:09:00.000Z', type: 'session_meta', payload: { id: 'multi-yield', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:09:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-my-1',
+          name: 'exec',
+          input:
+            'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/first.md\\n*** End Patch"));\n' +
+            'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/second.md\\n*** End Patch"));\n',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:09:02.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'c-my-1',
+          output: 'Script running with cell ID cell-mix\nSuccess. Updated the following files:\nM /repo/first.md',
+        },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:09:03.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'c-my-w1', name: 'wait', input: JSON.stringify({ cell_id: 'cell-mix' }) },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T17:09:04.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call_output', call_id: 'c-my-w1', output: 'Script failed\napply_patch verification failed: second.md' },
+      }),
+    ].join('\n');
+    const multiYieldObs = captureRecord({ transcriptPath: 'multi-yield.jsonl', format: 'codex', rawText: multiYieldRaw }).record.observed as Record<string, any>;
+    expect(multiYieldObs.files_touched).toEqual(['first.md']);
+    expect(multiYieldObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 1, failed: 1, unknown: 0 });
+
+    // 8. Structured filenames preserve leading/trailing whitespace & quotes; UNC share-rooted paths deduplicate cleanly
+    const structNamesRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:10:00.000Z', type: 'session_meta', payload: { id: 'struct-names', cwd: '/repo' } }),
+      ...['foo.txt', ' foo.txt', "'foo.txt'", '"foo.txt"'].map((name, idx) =>
+        JSON.stringify({
+          timestamp: `2026-12-07T17:10:0${idx + 1}.000Z`,
+          type: 'response_item',
+          payload: { type: 'function_call', name: 'read_file', call_id: `sn-${idx}`, arguments: JSON.stringify({ file_path: name }) },
+        }),
+      ),
+    ].join('\n');
+    expect((captureRecord({ transcriptPath: 'struct-names.jsonl', format: 'codex', rawText: structNamesRaw }).record.observed as Record<string, any>).files_touched).toHaveLength(4);
+
+    const uncShareRootRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T17:11:00.000Z', type: 'session_meta', payload: { id: 'unc-share-root', cwd: '\\\\fileserver\\eng\\repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:11:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'usr1', arguments: JSON.stringify({ file_path: '\\\\fileserver\\eng\\repo\\src\\app.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:11:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'usr2', arguments: JSON.stringify({ file_path: '\\repo\\src\\app.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T17:11:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'usr3', arguments: JSON.stringify({ file_path: '/repo/src/app.ts' }) } }),
+    ].join('\n');
+    expect((captureRecord({ transcriptPath: 'unc-share-root.jsonl', format: 'codex', rawText: uncShareRootRaw }).record.observed as Record<string, any>).files_touched).toEqual(['src/app.ts']);
+  });
+
+  it('rejects uncalled method patches, tracks running failures through wait, merges repeated call_id outputs, decodes JSON output envelopes, and preserves exact cwd and filename whitespace', () => {
+    // 1. Uncalled object/class method or arrow-param patch must NOT be confirmed on Script completed
+    const uncalledMethodRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:00:00.000Z', type: 'session_meta', payload: { id: 'uncalled-method', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:00:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-method',
+          name: 'exec',
+          input: 'const helper = { async fix() { await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/never-ran.md\\n*** End Patch"); } };',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:00:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-method', output: 'Script completed\nWall time 0.1 seconds\nOutput:\n{}' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:00:03.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-arrow-param',
+          name: 'exec',
+          input: 'const f = (x = tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/never-param.md\\n*** End Patch")) => x;',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:00:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-arrow-param', output: 'Script completed\nOutput:\n{}' } }),
+    ].join('\n');
+    const uncalledObs = captureRecord({ transcriptPath: 'uncalled.jsonl', format: 'codex', rawText: uncalledMethodRaw }).record.observed as Record<string, any>;
+    expect(uncalledObs.files_touched).toEqual([]);
+    expect(uncalledObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 0, failed: 0, unknown: 2 });
+
+    // 2. Caught patch failure in a still-running chunk still tracks the cell through wait completion
+    const reversedChunkRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:01:00.000Z', type: 'session_meta', payload: { id: 'rev-chunk', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:01:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-rev',
+          name: 'exec',
+          input:
+            'try { await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/a.md\\n*** End Patch"); } catch {}\n' +
+            'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/b.md\\n*** End Patch"));',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:01:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-rev', output: 'Script running with cell ID cell-rev\napply_patch verification failed: a.md' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:01:03.000Z', type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c-rev-w', name: 'wait', input: JSON.stringify({ cell_id: 'cell-rev' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:01:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-rev-w', output: 'Script completed\nSuccess. Updated the following files:\nM /repo/b.md' } }),
+    ].join('\n');
+    const revObs = captureRecord({ transcriptPath: 'rev-chunk.jsonl', format: 'codex', rawText: reversedChunkRaw }).record.observed as Record<string, any>;
+    expect(revObs.files_touched).toEqual(['b.md']);
+    expect(revObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 1, failed: 1, unknown: 0 });
+
+    // 3. Repeated outputs for the same call_id (e.g. notify() + final output) retain BOTH patch results in order
+    const multiOutRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:02:00.000Z', type: 'session_meta', payload: { id: 'multi-out', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:02:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-notify',
+          name: 'exec',
+          input:
+            'if (true) { notify(await tools.apply_patch(makeFirst())); text(await tools.apply_patch(makeSecond())); }',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:02:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-notify', output: 'Success. Updated the following files:\nM /repo/first.md' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:02:03.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-notify', output: 'Script completed\nSuccess. Updated the following files:\nM /repo/second.md' } }),
+    ].join('\n');
+    const multiOutObs = captureRecord({ transcriptPath: 'multi-out.jsonl', format: 'codex', rawText: multiOutRaw }).record.observed as Record<string, any>;
+    expect(multiOutObs.files_touched).toEqual(['first.md', 'second.md']);
+    expect(multiOutObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 2, failed: 0, unknown: 0 });
+
+    // 4. JSON-encoded string output envelope decodes `output` identically to object envelope
+    const makeJsonEnvelopeRaw = (outputField: unknown) =>
+      [
+        JSON.stringify({ timestamp: '2026-12-07T18:03:00.000Z', type: 'session_meta', payload: { id: 'json-env', cwd: '/repo' } }),
+        JSON.stringify({
+          timestamp: '2026-12-07T18:03:01.000Z',
+          type: 'response_item',
+          payload: { type: 'custom_tool_call', call_id: 'c-env', name: 'exec', input: 'if (true) await tools.apply_patch(dynamicPatch());' },
+        }),
+        JSON.stringify({ timestamp: '2026-12-07T18:03:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-env', output: outputField } }),
+      ].join('\n');
+    const envObj = { status: 'ok', output: 'Success. Updated the following files:\nM /repo/a.md' };
+    const envFromString = captureRecord({ transcriptPath: 'env-str.jsonl', format: 'codex', rawText: makeJsonEnvelopeRaw(JSON.stringify(envObj)) }).record.observed as Record<string, any>;
+    const envFromObject = captureRecord({ transcriptPath: 'env-obj.jsonl', format: 'codex', rawText: makeJsonEnvelopeRaw(envObj) }).record.observed as Record<string, any>;
+    expect(envFromString.files_touched).toEqual(['a.md']);
+    expect(envFromString.patch_outcomes).toEqual({ attempted: 1, confirmed: 1, failed: 0, unknown: 0 });
+    expect(envFromObject.files_touched).toEqual(['a.md']);
+    expect(envFromObject.patch_outcomes).toEqual({ attempted: 1, confirmed: 1, failed: 0, unknown: 0 });
+
+    // 5. Drive-to-UNC turn cwd change resolves share-rooted path against the active UNC share, NOT the old workspace drive
+    const driveToUncRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:04:00.000Z', type: 'session_meta', payload: { id: 'drive-unc', cwd: 'C:\\repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:04:01.000Z', type: 'turn_context', payload: { cwd: '\\\\server\\share\\repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:04:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'du1', arguments: JSON.stringify({ file_path: '\\\\server\\share\\repo\\src\\one.ts' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:04:03.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'du2', arguments: JSON.stringify({ file_path: '\\repo\\src\\one.ts' }) } }),
+    ].join('\n');
+    const driveToUncObs = captureRecord({ transcriptPath: 'drive-unc.jsonl', format: 'codex', rawText: driveToUncRaw }).record.observed as Record<string, any>;
+    expect(driveToUncObs.files_touched).toEqual(['/[local-path-redacted]']);
+
+    // 6. Exact untrimmed cwd preserves trailing-space workspace containment; verifier suppresses leading-space filenames instead of trimming them
+    const spaceCwdRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:05:00.000Z', type: 'session_meta', payload: { id: 'space-cwd', cwd: '/work/repo ' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:05:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'sc1', arguments: JSON.stringify({ file_path: '/work/repo /inside.md' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:05:02.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'sc2', arguments: JSON.stringify({ file_path: '/work/repo/outside.md' }) } }),
+    ].join('\n');
+    const spaceCwdRec = captureRecord({ transcriptPath: 'space-cwd.jsonl', format: 'codex', rawText: spaceCwdRaw }).record;
+    expect((spaceCwdRec.observed as Record<string, any>).files_touched).toEqual(['/[local-path-redacted]', 'inside.md']);
+
+    const leadingSpaceRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:06:00.000Z', type: 'session_meta', payload: { id: 'lead-space', cwd: '/work/repo' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:06:01.000Z', type: 'response_item', payload: { type: 'function_call', name: 'read_file', call_id: 'ls1', arguments: JSON.stringify({ file_path: ' foo.txt' }) } }),
+    ].join('\n');
+    const leadingSpaceRec = captureRecord({ transcriptPath: 'lead-space.jsonl', format: 'codex', rawText: leadingSpaceRaw }).record;
+    expect((leadingSpaceRec.observed as Record<string, any>).files_touched).toEqual([' foo.txt']);
+    const leadingTrust = buildAmbientTrustReport(leadingSpaceRec, 'lead-space.json');
+    expect(leadingTrust.transcript_observed.files_touched.samples).toEqual([]);
+    expect(leadingTrust.transcript_observed.files_touched.suppressed_count).toBe(1);
+
+    // 7. Early exit() and Promise.allSettled([tools.apply_patch(p)]) must NOT confirm unexecuted/swallowed patches
+    const skippedExecRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:07:00.000Z', type: 'session_meta', payload: { id: 'skip-exec', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:07:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-exit',
+          name: 'exec',
+          input: 'const p = "*** Begin Patch\\n*** Update File: /repo/a.md\\n*** End Patch";\nexit();\nawait tools.apply_patch(p);',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:07:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-exit', output: 'Script completed\nOutput:\n{}' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:07:03.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-settled',
+          name: 'exec',
+          input: 'const p = "*** Begin Patch\\n*** Update File: /repo/b.md\\n*** End Patch";\nawait Promise.allSettled([tools.apply_patch(p)]);',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:07:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-settled', output: 'Script completed\nOutput:\n{}' } }),
+    ].join('\n');
+    const skippedObs = captureRecord({ transcriptPath: 'skip-exec.jsonl', format: 'codex', rawText: skippedExecRaw }).record.observed as Record<string, any>;
+    expect(skippedObs.files_touched).toEqual([]);
+    expect(skippedObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 0, failed: 0, unknown: 2 });
+
+    // 8. Colon in opaque cell ID (`g2:5`) still links running chunk to its wait completion
+    const colonCellRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:08:00.000Z', type: 'session_meta', payload: { id: 'colon-cell', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:08:01.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call',
+          call_id: 'c-col',
+          name: 'exec',
+          input:
+            'try { await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/a.md\\n*** End Patch"); } catch {}\n' +
+            'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: /repo/b.md\\n*** End Patch"));',
+        },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:08:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-col', output: 'Script running with cell ID g2:5\napply_patch verification failed: a.md' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:08:03.000Z', type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c-col-w', name: 'wait', input: JSON.stringify({ cell_id: 'g2:5' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:08:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-col-w', output: 'Script completed\nSuccess. Updated the following files:\nM /repo/b.md' } }),
+    ].join('\n');
+    const colonObs = captureRecord({ transcriptPath: 'colon-cell.jsonl', format: 'codex', rawText: colonCellRaw }).record.observed as Record<string, any>;
+    expect(colonObs.files_touched).toEqual(['b.md']);
+    expect(colonObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 1, failed: 1, unknown: 0 });
+
+    // 9. Mid-run notify() success chunk after yield keeps cell open until terminal wait arrives
+    const notifyAfterYieldRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:09:00.000Z', type: 'session_meta', payload: { id: 'notify-yield', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:09:01.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'c-ny', name: 'exec', input: 'if (true) { notify(await tools.apply_patch(p1())); text(await tools.apply_patch(p2())); }' },
+      }),
+      JSON.stringify({ timestamp: '2026-12-07T18:09:02.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-ny', output: 'Script running with cell ID cell-one' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:09:03.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-ny', output: 'Success. Updated the following files:\nM /repo/a.md' } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:09:04.000Z', type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'c-ny-w', name: 'wait', input: JSON.stringify({ cell_id: 'cell-one' }) } }),
+      JSON.stringify({ timestamp: '2026-12-07T18:09:05.000Z', type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'c-ny-w', output: 'Script completed\nSuccess. Updated the following files:\nM /repo/b.md' } }),
+    ].join('\n');
+    const notifyYieldObs = captureRecord({ transcriptPath: 'notify-yield.jsonl', format: 'codex', rawText: notifyAfterYieldRaw }).record.observed as Record<string, any>;
+    expect(notifyYieldObs.files_touched).toEqual(['a.md', 'b.md']);
+    expect(notifyYieldObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 2, failed: 0, unknown: 0 });
+
+    // 10. Adjacent tool-output content blocks without trailing newlines preserve a line boundary between patch blocks
+    const adjacentBlocksRaw = [
+      JSON.stringify({ timestamp: '2026-12-07T18:10:00.000Z', type: 'session_meta', payload: { id: 'adj-blocks', cwd: '/repo' } }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:10:01.000Z',
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', call_id: 'c-adj', name: 'exec', input: 'if (true) { text(await tools.apply_patch(p1())); text(await tools.apply_patch(p2())); }' },
+      }),
+      JSON.stringify({
+        timestamp: '2026-12-07T18:10:02.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'custom_tool_call_output',
+          call_id: 'c-adj',
+          output: [
+            { type: 'input_text', text: 'Success. Updated the following files:\nM /repo/a.md' },
+            { type: 'input_text', text: 'Success. Updated the following files:\nM /repo/b.md' },
+          ],
+        },
+      }),
+    ].join('\n');
+    const adjObs = captureRecord({ transcriptPath: 'adj-blocks.jsonl', format: 'codex', rawText: adjacentBlocksRaw }).record.observed as Record<string, any>;
+    expect(adjObs.files_touched).toEqual(['a.md', 'b.md']);
+    expect(adjObs.patch_outcomes).toEqual({ attempted: 2, confirmed: 2, failed: 0, unknown: 0 });
   });
 });
 

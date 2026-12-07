@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { callMcpTool, listMcpTools, McpJsonRpcError, type McpToolContext } from './mcp-tools.js';
-import { listMcpResources, readMcpResource } from './mcp-resources.js';
 import { packageVersion } from './version.js';
 
 export interface McpJsonRpcRequest {
@@ -32,6 +32,7 @@ export type McpJsonRpcLineResult = McpJsonRpcResponse | McpJsonRpcResponse[] | n
 
 type JsonRecord = Record<string, unknown>;
 const MCP_PROTOCOL_VERSION = '2024-11-05';
+export const MAX_MCP_REQUEST_ID_BYTES = 3600;
 
 export function handleMcpJsonRpcLine(line: string, context: McpToolContext): McpJsonRpcLineResult {
   const trimmed = line.trim();
@@ -54,11 +55,14 @@ export function handleMcpJsonRpcLine(line: string, context: McpToolContext): Mcp
 
 export function handleMcpJsonRpcRequest(parsed: unknown, context: McpToolContext): McpJsonRpcResponse | null {
   if (!isRecord(parsed) || parsed.jsonrpc !== '2.0' || typeof parsed.method !== 'string') {
-    return errorResponse(extractId(parsed), -32600, 'Invalid Request');
+    return errorResponse(extractBoundedId(parsed), -32600, 'Invalid Request');
   }
   const hasId = Object.prototype.hasOwnProperty.call(parsed, 'id');
   if (!hasId) return null;
   if (!isValidId(parsed.id)) return errorResponse(null, -32600, 'Invalid Request');
+  if (Buffer.byteLength(JSON.stringify(parsed.id), 'utf8') > MAX_MCP_REQUEST_ID_BYTES) {
+    return errorResponse(null, -32600, `Invalid Request: request id exceeds ${MAX_MCP_REQUEST_ID_BYTES}-byte wire limit`);
+  }
   const id = parsed.id;
 
   try {
@@ -68,7 +72,6 @@ export function handleMcpJsonRpcRequest(parsed: unknown, context: McpToolContext
           protocolVersion: protocolVersion(parsed.params),
           capabilities: {
             tools: {},
-            resources: {},
           },
           serverInfo: {
             name: 'open-scaffold-mcp',
@@ -81,21 +84,13 @@ export function handleMcpJsonRpcRequest(parsed: unknown, context: McpToolContext
       case 'tools/call': {
         const params = asRecord(parsed.params, 'tools/call params must be an object');
         const name = requiredString(params, 'name');
-        const toolArgs = params.arguments ?? {};
-        const result = callMcpTool(name, toolArgs, context);
-        const compactText = name === 'get_handoff' && isRecord(toolArgs) && toolArgs.include_history === false;
+        const toolArgs = params.arguments === undefined ? {} : params.arguments;
+        const result = callMcpTool(name, toolArgs, { ...context, requestId: id });
+        const compactText = name === 'get_handoff' && !(isRecord(toolArgs) && toolArgs.include_history === true);
         return successResponse(id, {
           content: [{ type: 'text', text: compactText ? JSON.stringify(result) : JSON.stringify(result, null, 2) }],
           structuredContent: result,
         });
-      }
-      case 'resources/list':
-        return successResponse(id, { resources: listMcpResources(context.root) });
-      case 'resources/read': {
-        const params = asRecord(parsed.params, 'resources/read params must be an object');
-        const uri = requiredString(params, 'uri');
-        const content = readMcpResource(uri, { root: context.root });
-        return successResponse(id, { contents: [content] });
       }
       case 'notifications/initialized':
         return parsed.id === undefined ? null : successResponse(id, {});
@@ -109,7 +104,7 @@ export function handleMcpJsonRpcRequest(parsed: unknown, context: McpToolContext
 }
 
 export function renderMcpValidationStatus(root: string): string {
-  const result = callMcpTool('get_status', {}, { root, allowWrite: false });
+  const result = callMcpTool('get_status', {}, { root });
   return JSON.stringify(result, null, 2);
 }
 
@@ -117,6 +112,7 @@ export async function runMcpStdioServer(context: McpToolContext, input: Readable
   let mode: 'unknown' | 'framed' | 'line' = 'unknown';
   let frameBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   let lineBuffer = '';
+  const lineDecoder = new StringDecoder('utf8');
 
   for await (const chunk of input) {
     const chunkBuffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
@@ -133,21 +129,24 @@ export async function runMcpStdioServer(context: McpToolContext, input: Readable
         continue;
       } else {
         mode = 'line';
-        lineBuffer = frameBuffer.toString('utf8');
+        lineBuffer = lineDecoder.write(frameBuffer);
         frameBuffer = Buffer.alloc(0);
       }
     } else if (mode === 'framed') {
       frameBuffer = Buffer.concat([frameBuffer, chunkBuffer]);
     } else {
-      lineBuffer += chunkBuffer.toString('utf8');
+      lineBuffer += lineDecoder.write(chunkBuffer);
     }
 
     if (mode === 'framed') frameBuffer = processMcpFrameBuffer(frameBuffer, context, output);
     if (mode === 'line') lineBuffer = processMcpLineBuffer(lineBuffer, context, output);
   }
 
-  if (mode === 'line' && lineBuffer.trim()) {
-    writeMcpJsonRpcResponse(output, handleMcpJsonRpcLine(lineBuffer, context), false);
+  if (mode === 'line') {
+    lineBuffer += lineDecoder.end();
+    if (lineBuffer.trim()) {
+      writeMcpJsonRpcResponse(output, handleMcpJsonRpcLine(lineBuffer, context), false);
+    }
   }
 }
 
@@ -224,15 +223,14 @@ export async function runMcpCommand(args: string[], root = process.cwd()): Promi
     return 2;
   }
 
-  let allowWrite = false;
   let validate = false;
   let serverRoot = root;
   for (let i = 0; i < rest.length; i += 1) {
     const flag = rest[i];
     switch (flag) {
       case '--allow-write':
-        allowWrite = true;
-        break;
+        process.stderr.write('--allow-write was retired in v0.40.0; osc mcp serve is strictly read-only (get_handoff, get_shift, get_status).\n');
+        return 2;
       case '--validate':
         validate = true;
         break;
@@ -264,16 +262,28 @@ export async function runMcpCommand(args: string[], root = process.cwd()): Promi
     return 0;
   }
 
-  await runMcpStdioServer({ root: serverRoot, allowWrite });
+  await runMcpStdioServer({ root: serverRoot });
   return 0;
 }
 
 function printMcpUsage(stream: Writable): void {
-  stream.write('Usage: osc mcp serve [--repo <path>] [--allow-write] [--validate]\n');
+  stream.write('Usage: osc mcp serve [--repo <path>] [--validate]\n');
 }
 
 function printMcpServeUsage(stream: Writable): void {
-  stream.write('Usage: osc mcp serve [--repo <path>] [--allow-write] [--validate]\n\nOptions:\n  --repo <path>  Open Scaffold repository root to expose. Defaults to the current working directory.\n  --allow-write  Enable write tools such as create_plan, amend_plan, close_plan, and create_evidence.\n  --validate     Print local scaffold status JSON and exit without starting stdio.\n');
+  stream.write(
+    [
+      'Usage: osc mcp serve [--repo <path>] [--validate]',
+      '',
+      'Strictly read-only 3-tool MCP bridge (get_handoff, get_shift, get_status) for locked-down / no-shell AI hosts.',
+      'Normal coding agents with terminal access should run `osc handoff` directly.',
+      '',
+      'Options:',
+      '  --repo <path>  Repository root to expose. Defaults to the current working directory.',
+      '  --validate     Print local workspace status JSON and exit without starting stdio.',
+      '',
+    ].join('\n'),
+  );
 }
 
 function isHelpArg(value: string | undefined): boolean {
@@ -289,8 +299,44 @@ function successResponse(id: string | number | null, result: unknown): McpJsonRp
   return { jsonrpc: '2.0', id, result };
 }
 
+const MAX_MCP_ERROR_WIRE_BYTES = 6000;
+
+function framedWireBytes(response: unknown): number {
+  const bodyBytes = Buffer.byteLength(JSON.stringify(response), 'utf8');
+  return Buffer.byteLength(`Content-Length: ${bodyBytes}\r\n\r\n`, 'utf8') + bodyBytes;
+}
+
 function errorResponse(id: string | number | null, code: number, message: string, data?: unknown): McpJsonRpcFailure {
-  return { jsonrpc: '2.0', id, error: data === undefined ? { code, message } : { code, message, data } };
+  const build = (msg: string, extra?: unknown): McpJsonRpcFailure => ({
+    jsonrpc: '2.0',
+    id,
+    error: extra === undefined ? { code, message: msg } : { code, message: msg, data: extra },
+  });
+  let msg = message;
+  let extra = data;
+  let resp = build(msg, extra);
+  if (framedWireBytes(resp) <= MAX_MCP_ERROR_WIRE_BYTES) return resp;
+
+  if (extra !== undefined) {
+    extra = undefined;
+    resp = build(msg);
+    if (framedWireBytes(resp) <= MAX_MCP_ERROR_WIRE_BYTES) return resp;
+  }
+
+  // Binary-search message code-point prefix against ACTUAL JSON-escaped Content-Length wire bytes.
+  const chars = [...msg];
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${chars.slice(0, mid).join('')}…`;
+    if (framedWireBytes(build(candidate)) <= MAX_MCP_ERROR_WIRE_BYTES) lo = mid;
+    else hi = mid - 1;
+  }
+  msg = lo > 0 ? `${chars.slice(0, lo).join('')}…` : 'Error';
+  resp = build(msg);
+  if (framedWireBytes(resp) <= MAX_MCP_ERROR_WIRE_BYTES) return resp;
+  return { jsonrpc: '2.0', id: null, error: { code, message: 'Error' } };
 }
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -317,6 +363,9 @@ function isValidId(value: unknown): value is string | number {
   return typeof value === 'string' || typeof value === 'number';
 }
 
-function extractId(value: unknown): string | number | null {
-  return isRecord(value) ? normalizeId(value.id) : null;
+function extractBoundedId(value: unknown): string | number | null {
+  if (!isRecord(value)) return null;
+  const id = normalizeId(value.id);
+  if (id === null) return null;
+  return Buffer.byteLength(JSON.stringify(id), 'utf8') <= MAX_MCP_REQUEST_ID_BYTES ? id : null;
 }

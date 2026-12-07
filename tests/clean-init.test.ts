@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { initializeCleanScaffold, previewCleanInit } from '../src/init.js';
@@ -35,7 +35,7 @@ afterEach(() => {
   for (const dir of tempRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-describe('clean 0.36.0 osc init (#325)', () => {
+describe('clean v0.40.0 osc init', () => {
   it('creates only 3 files inside .osc/ by default with zero root clutter', () => {
     const target = tempDir();
     const res = spawnSync(tsx, [cli, 'init', '--target', target, '--non-interactive'], { encoding: 'utf8' });
@@ -50,16 +50,25 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(existsSync(join(target, 'AGENTS.md'))).toBe(false);
     expect(existsSync(join(target, 'CLAUDE.md'))).toBe(false);
     expect(existsSync(join(target, 'verify.sh'))).toBe(false);
+    expect(existsSync(join(target, 'MISSION.md'))).toBe(false);
     expect(existsSync(join(target, 'docs'))).toBe(false);
 
-    // osc verify and MCP get_status must report healthy immediately on a clean 3-file .osc/ notebook.
-    const verifyRes = spawnSync(tsx, [cli, 'verify'], { cwd: target, encoding: 'utf8' });
-    expect(verifyRes.status, verifyRes.stderr).toBe(0);
-    const mcpStatus = callMcpTool('get_status', {}, { root: target, allowWrite: false }) as {
-      verify: { ok: boolean; failures: unknown[] };
+    // osc status and MCP get_status must report healthy immediately on a clean 3-file .osc/ notebook.
+    const statusRes = spawnSync(tsx, [cli, 'status', '--json'], { cwd: target, encoding: 'utf8' });
+    expect(statusRes.status, statusRes.stderr).toBe(0);
+    const cliStatus = JSON.parse(statusRes.stdout) as { initialized: boolean; context: { present: boolean }; shift_handover: { present: boolean } };
+    expect(cliStatus.initialized).toBe(true);
+    expect(cliStatus.context.present).toBe(true);
+    expect(cliStatus.shift_handover.present).toBe(true);
+
+    const mcpStatus = callMcpTool('get_status', {}, { root: target }) as {
+      initialized: boolean;
+      context: { present: boolean };
+      shift_handover: { present: boolean };
     };
-    expect(mcpStatus.verify.ok).toBe(true);
-    expect(mcpStatus.verify.failures).toEqual([]);
+    expect(mcpStatus.initialized).toBe(true);
+    expect(mcpStatus.context.present).toBe(true);
+    expect(mcpStatus.shift_handover.present).toBe(true);
   });
 
   it('appends a delimited managed block without clobbering existing rules and is idempotent', () => {
@@ -76,8 +85,8 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(afterFirst).toContain(`npx open-scaffold@${packageVersion()}`);
     expect(afterFirst).not.toContain('@latest');
     expect(afterFirst).not.toContain('github.com');
+    expect(afterFirst).not.toContain('osc plan');
 
-    // User edits .osc/context.md and AGENTS.md outside the managed block.
     writeFileSync(join(target, '.osc/context.md'), '# Project Context\n\nCustom enterprise notes.\n', 'utf8');
     writeFileSync(join(target, 'AGENTS.md'), `${afterFirst}\n## Footer\n\nKeep me.\n`, 'utf8');
 
@@ -112,42 +121,162 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(readFileSync(join(customSkillDir, 'open-scaffold', 'SKILL.md'), 'utf8')).toContain('name: oscd');
 
     const repoSkill = initializeCleanScaffold({ target, instructions: 'none', skill: 'repo' });
-    expect(repoSkill.actions.some((a) => a.path === '.agents/skills/open-scaffold/SKILL.md')).toBe(true);
+    expect(repoSkill.actions.some((a) => a.path === '.agents/skills/open-scaffold/SKILL.md' && a.action === 'create')).toBe(true);
     expect(readFileSync(join(target, '.agents/skills/open-scaffold/SKILL.md'), 'utf8')).toBe(bundledSkill);
+
+    // Re-running preview on an existing skill accurately reports `overwrite` (not `update-block`)
+    const secondPreview = previewCleanInit({ target, instructions: 'none', skill: 'repo', dryRun: true });
+    expect(secondPreview.actions.find((a) => a.path === '.agents/skills/open-scaffold/SKILL.md')?.action).toBe('overwrite');
+
+    // Symlinked ancestor directory above custom --skill-dir is refused before writing
+    const symlinkHost = tempDir('osc-skill-symlink-host-');
+    const realTargetDir = join(symlinkHost, 'real-dir');
+    mkdirSync(realTargetDir, { recursive: true });
+    const linkDir = join(symlinkHost, 'linked-ancestor');
+    symlinkSync(realTargetDir, linkDir, 'dir');
+    const nestedUnderLink = join(linkDir, 'existing-child');
+    mkdirSync(nestedUnderLink, { recursive: true });
+    expect(() => initializeCleanScaffold({ target, instructions: 'none', skill: 'user', skillDir: nestedUnderLink })).toThrow(/symlinked path/i);
   });
 
-  it('supports opt-in Gear 2 plans and close on a clean 3-file .osc/ repo without root MISSION.md', () => {
+  it('retires legacy --tier flags and retired Gear 2 commands with a clear open-scaffold@0.37.0 migration note', () => {
     const target = tempDir();
-    initializeCleanScaffold({ target, instructions: 'none', skill: 'none' });
+    const tierRes = spawnSync(tsx, [cli, 'init', '--tier', 'min', '--target', target], { encoding: 'utf8' });
+    expect(tierRes.status).toBe(2);
+    expect(tierRes.stderr).toContain('retired in v0.40.0');
+    expect(tierRes.stderr).toContain('open-scaffold@0.37.0');
+    expect(listFiles(target)).toEqual([]);
 
-    const created = execFileSync(tsx, [cli, 'plan', 'new', '001-multi-shift', '--stage', 'active'], { cwd: target, encoding: 'utf8' });
-    expect(created).toContain('.osc/plans/active/001-multi-shift.md');
-    expect(existsSync(join(target, '.osc/plans/active/001-multi-shift.md'))).toBe(true);
-
-    const closed = execFileSync(tsx, [cli, 'close', '001-multi-shift', '--message', 'shipped cleanly'], { cwd: target, encoding: 'utf8' });
-    expect(closed).toContain('Closed: 001-multi-shift');
-    expect(existsSync(join(target, '.osc/plans/done/001-multi-shift.md'))).toBe(true);
-    expect(existsSync(join(target, 'MISSION.md'))).toBe(false);
-    expect(readFileSync(join(target, '.osc/CHANGELOG.md'), 'utf8')).toContain('closed 001-multi-shift — shipped cleanly');
+    for (const cmd of ['plan', 'amend', 'close', 'evidence', 'verify', 'first-run', 'trace', 'compare', 'evolve', 'cockpit']) {
+      const retiredRes = spawnSync(tsx, [cli, cmd], { cwd: target, encoding: 'utf8' });
+      expect(retiredRes.status, cmd).toBe(2);
+      expect(retiredRes.stderr, cmd).toContain(`osc ${cmd} was retired in v0.40.0`);
+      expect(retiredRes.stderr, cmd).toContain('open-scaffold@0.37.0');
+    }
   });
 
-  it('honors --dry-run on legacy --tier init without writing or overwriting files and rejects mixed clean/legacy flags', () => {
-    const emptyTarget = tempDir('osc-legacy-dry-empty-');
-    const dryRes = spawnSync(tsx, [cli, 'init', '--tier', 'min', '--target', emptyTarget, '--dry-run'], { encoding: 'utf8' });
-    expect(dryRes.status, dryRes.stderr).toBe(0);
-    expect(dryRes.stdout).toContain('Dry-run: legacy min Open Scaffold init');
-    expect(listFiles(emptyTarget)).toEqual([]);
+  it('refuses to modify instruction files with orphan, reversed, or duplicate Open Scaffold markers', () => {
+    const cases: Array<[string, string]> = [
+      ['orphan-start', '# Team Rules\n\n<!-- open-scaffold:start -->\n\n- Keep this critical rule.\n'],
+      ['orphan-end', '# Team Rules\n\n- Keep this critical rule.\n<!-- open-scaffold:end -->\n'],
+      ['reversed', '# Team Rules\n\n<!-- open-scaffold:end -->\n- Keep rule.\n<!-- open-scaffold:start -->\n'],
+      ['duplicate-start', '<!-- open-scaffold:start -->\nA\n<!-- open-scaffold:start -->\nB\n<!-- open-scaffold:end -->\n'],
+    ];
+    for (const [label, initial] of cases) {
+      const target = tempDir(`osc-init-markers-${label}-`);
+      writeFileSync(join(target, 'AGENTS.md'), initial, 'utf8');
+      const dryRes = spawnSync(tsx, [cli, 'init', '--target', target, '--instructions', 'agents', '--non-interactive', '--dry-run'], { encoding: 'utf8' });
+      expect(dryRes.status, `${label} dry-run`).toBe(1);
+      expect(dryRes.stderr, `${label} dry-run`).toMatch(/malformed or ambiguous Open Scaffold markers/i);
 
-    const existingTarget = tempDir('osc-legacy-dry-existing-');
-    writeFileSync(join(existingTarget, 'MISSION.md'), '# Original Mission\n', 'utf8');
-    const forceDry = spawnSync(tsx, [cli, 'init', '--tier=min', '--target', existingTarget, '--force', '--dry-run'], { encoding: 'utf8' });
-    expect(forceDry.status, forceDry.stderr).toBe(0);
-    expect(forceDry.stdout).toContain('[overwrite] MISSION.md');
-    expect(readFileSync(join(existingTarget, 'MISSION.md'), 'utf8')).toBe('# Original Mission\n');
-    expect(existsSync(join(existingTarget, '.osc'))).toBe(false);
+      const writeRes = spawnSync(tsx, [cli, 'init', '--target', target, '--instructions', 'agents', '--non-interactive'], { encoding: 'utf8' });
+      expect(writeRes.status, `${label} write`).toBe(1);
+      expect(writeRes.stderr, `${label} write`).toMatch(/malformed or ambiguous Open Scaffold markers/i);
+      expect(readFileSync(join(target, 'AGENTS.md'), 'utf8'), `${label} preserved`).toBe(initial);
+    }
 
-    const mixed = spawnSync(tsx, [cli, 'init', '--tier', 'min', '--target', emptyTarget, '--instructions', 'agents'], { encoding: 'utf8' });
-    expect(mixed.status).toBe(2);
-    expect(mixed.stderr).toContain('cannot be combined');
+    // Documenting markers inside inline code, fenced code blocks, or 4-space indented code does NOT trigger update-block or delete team rules
+    const docTarget = tempDir('osc-init-doc-markers-');
+    const docAgents = [
+      '# Team Rules',
+      '',
+      '- Documented inline: `<!-- open-scaffold:start -->` and `<!-- open-scaffold:end -->`.',
+      '- Critical team rule: never drop production tables.',
+      '',
+      '```html',
+      '<!-- open-scaffold:start -->',
+      'example only',
+      '<!-- open-scaffold:end -->',
+      '```',
+      '',
+      '    <!-- open-scaffold:start -->',
+      '    <!-- open-scaffold:end -->',
+      '',
+      '- ```html',
+      '  <!-- open-scaffold:start -->',
+      '  list-marker-line fence example',
+      '  <!-- open-scaffold:end -->',
+      '  ```',
+      '',
+      '- Indented list fence:',
+      '  ```html',
+      '  <!-- open-scaffold:start -->',
+      '  nested list fence example',
+      '  <!-- open-scaffold:end -->',
+      '  ```',
+      '',
+    ].join('\n');
+    writeFileSync(join(docTarget, 'AGENTS.md'), docAgents, 'utf8');
+    const docPreview = previewCleanInit({ target: docTarget, instructions: 'agents', skill: 'none', dryRun: true });
+    expect(docPreview.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('append-block');
+    const docInit = initializeCleanScaffold({ target: docTarget, instructions: 'agents', skill: 'none' });
+    expect(docInit.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('append-block');
+    const afterDocInit = readFileSync(join(docTarget, 'AGENTS.md'), 'utf8');
+    expect(afterDocInit).toContain(docAgents);
+    expect(afterDocInit).toContain('Critical team rule: never drop production tables.');
+    // Second init updates only the appended standalone managed block while keeping all documentation intact
+    const secondDocInit = initializeCleanScaffold({ target: docTarget, instructions: 'agents', skill: 'none' });
+    expect(secondDocInit.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('update-block');
+    expect(readFileSync(join(docTarget, 'AGENTS.md'), 'utf8')).toContain(docAgents);
+
+    // CommonMark container edge cases:
+    // (a) 4-space-indented backticks do NOT close a top-level fence
+    // (b) indented blockquote inside a list does NOT clear list context before later list paragraphs
+    // (c) unclosed fence inside a list item terminates on dedent so reruns update (not duplicate) the real managed block
+    const edgeTarget = tempDir('osc-init-cm-edge-');
+    const edgeAgents = [
+      '# Team Rules',
+      '',
+      '```markdown',
+      '    ```',
+      '<!-- open-scaffold:start -->',
+      'still inside top-level fence',
+      '<!-- open-scaffold:end -->',
+      '```',
+      '',
+      '- List item with blockquote:',
+      '  > Quoted note inside list.',
+      '',
+      '  <!-- open-scaffold:start -->',
+      '  example inside list paragraph',
+      '  <!-- open-scaffold:end -->',
+      '',
+      '- List item with unclosed fence:',
+      '  ```html',
+      '  unclosed inside list item',
+      '',
+      'Back at top level.',
+      '',
+    ].join('\n');
+    writeFileSync(join(edgeTarget, 'AGENTS.md'), edgeAgents, 'utf8');
+    const r1 = initializeCleanScaffold({ target: edgeTarget, instructions: 'agents', skill: 'none' });
+    expect(r1.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('append-block');
+    const r2 = initializeCleanScaffold({ target: edgeTarget, instructions: 'agents', skill: 'none' });
+    expect(r2.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('update-block');
+    const r3 = initializeCleanScaffold({ target: edgeTarget, instructions: 'agents', skill: 'none' });
+    expect(r3.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('update-block');
+    const finalEdge = readFileSync(join(edgeTarget, 'AGENTS.md'), 'utf8');
+    expect(finalEdge).toContain(edgeAgents);
+    // Exactly 1 real managed start marker at column 0 outside the two example blocks
+    const topLevelStarts = finalEdge.split('\n').filter((l) => l === '<!-- open-scaffold:start -->');
+    expect(topLevelStarts).toHaveLength(2); // 1 inside top-level fence + 1 real managed block (never duplicated)
+
+    // (d) 5+ spaces after bullet starts an indented code block inside list (list indent = 2, NOT 6),
+    //     so 2-space-indented example markers in the next paragraph remain inside the list and are preserved
+    const fiveSpaceTarget = tempDir('osc-init-five-space-');
+    const fiveSpaceAgents = [
+      '# Team Rules',
+      '',
+      '-     run-check',
+      '',
+      '  <!-- open-scaffold:start -->',
+      '  KEEP',
+      '  <!-- open-scaffold:end -->',
+      '',
+    ].join('\n');
+    writeFileSync(join(fiveSpaceTarget, 'AGENTS.md'), fiveSpaceAgents, 'utf8');
+    const fiveRes = initializeCleanScaffold({ target: fiveSpaceTarget, instructions: 'agents', skill: 'none' });
+    expect(fiveRes.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('append-block');
+    expect(readFileSync(join(fiveSpaceTarget, 'AGENTS.md'), 'utf8')).toContain(fiveSpaceAgents);
   });
 });

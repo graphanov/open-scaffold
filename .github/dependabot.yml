@@ -21,10 +21,3 @@ updates:
           - "patch"
       optional-dependencies:
         dependency-type: "production"
-
-  - package-ecosystem: "npm"
-    directory: "/packages/runtime-omx"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 5

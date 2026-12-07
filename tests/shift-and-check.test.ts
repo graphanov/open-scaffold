@@ -11,8 +11,10 @@ import {
   computeNonHandoverFromCaptured,
   evaluateCheckReceipt,
   evaluateCheckReceipts,
+  findScaffoldRoot,
   observeGitState,
   readShiftHandover,
+  resolveCheckCommand,
   resolveShiftTarget,
   runObservedCheck,
   sanitizeBranchSlug,
@@ -380,10 +382,8 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(bigReceipts[0]?.freshness).toBe('unknown');
   });
 
-  it('marks checks STALE when source files mutate mid-run and prioritizes shift handovers over backlog-only plans', () => {
+  it('marks checks STALE when source files mutate mid-run and keeps shift handover Next Step primary', () => {
     const dir = gitRepoFixture();
-    // Create a backlog plan while no active plan exists.
-    execFileSync(tsx, [cli, 'plan', 'new', '010-future-backlog', '--stage', 'backlog'], { cwd: dir, encoding: 'utf8' });
     execFileSync(tsx, [cli, 'handover', '--state', 'Working Gear 1 shift', '--next', 'Finish cache invalidation'], { cwd: dir, encoding: 'utf8' });
 
     const beforeCheck = compileResume(dir);
@@ -990,14 +990,6 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const afterFailWithNext = compileResume(repo2);
     expect(afterFailWithNext.summary.next_bounded_action).toBe('Patch failing assertion before merge');
     expect(afterFailWithNext.summary.next_commands[0]).toContain('osc check -- node -e');
-
-    // Gear 2 pending gate takes precedence over Gear 1 shift handover
-    execFileSync(tsx, [cli, 'plan', 'new', '099-gate-precedence', '--stage', 'active'], { cwd: repo2, encoding: 'utf8' });
-    mkdirSync(join(repo2, '.osc/runs/run-gate-1'), { recursive: true });
-    writeFileSync(join(repo2, '.osc/runs/run-gate-1/run.json'), JSON.stringify({ runId: 'run-gate-1', plan: '099-gate-precedence', taskId: 'task-1' }), 'utf8');
-    writeFileSync(join(repo2, '.osc/runs/run-gate-1/status.json'), JSON.stringify({ runId: 'run-gate-1', taskId: 'task-1', state: 'waiting_on_human', pendingHumanGates: [{ id: 'gate-approve-1' }] }), 'utf8');
-    const withGate = compileResume(repo2);
-    expect(withGate.summary.next_bounded_action).toContain('gate-approve-1');
   });
 
   it('patches shift handovers non-destructively with reader heading precedence and keeps lossless context, recency, and 600-char compact budgets', () => {
@@ -1275,4 +1267,611 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
       expect(compact.packet).toContain('Verify end-to-end payment settlement');
     }
   });
+
+  it('preserves indented sibling H2 and following H1 sections on patch, stops root discovery at nested .git boundaries, reports unknown dirty state on git status failure, and accepts inline --decision=value flags', () => {
+    // 1. Indented H2 and following H1 survive ## State updates byte-for-byte
+    const dir = gitRepoFixture();
+    const trickyNote = [
+      '# Shift Handover',
+      '',
+      '## State',
+      '',
+      'Old state',
+      '',
+      '  ## Rollback',
+      '',
+      'Keep indented rollback procedure.',
+      '',
+      '# Appendix',
+      '',
+      'Keep top-level appendix intact.',
+      '',
+    ].join('\n');
+    writeFileSync(join(dir, '.osc/handover.md'), trickyNote, 'utf8');
+    writeShiftHandover(dir, { state: 'New state' });
+    const patched = readFileSync(join(dir, '.osc/handover.md'), 'utf8');
+    expect(patched).toContain('New state');
+    expect(patched).toContain('  ## Rollback\n\nKeep indented rollback procedure.');
+    expect(patched).toContain('# Appendix\n\nKeep top-level appendix intact.');
+
+    // 2. Inline repeatable CLI flags (`--decision=...`, `--dead-end=...`) persist instead of being silently dropped
+    const inlineRes = spawnSync(tsx, [cli, 'note', '--state=Inline state', '--decision=Keep inline 1', '--decision=Keep inline 2', '--dead-end=Avoid drop'], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+    expect(inlineRes.status, inlineRes.stderr).toBe(0);
+    const afterInline = readShiftHandover(dir);
+    expect(afterInline.sections.state).toBe('Inline state');
+    expect(afterInline.sections.decisions).toContain('Keep inline 1');
+    expect(afterInline.sections.decisions).toContain('Keep inline 2');
+    expect(afterInline.sections.dead_ends).toContain('Avoid drop');
+
+    // 3. Nested independent Git checkout (directory .git AND worktree file .git) must NOT inherit parent .osc/
+    const childRepo = join(dir, 'nested-child');
+    mkdirSync(childRepo, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: childRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'child@example.test'], { cwd: childRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Child'], { cwd: childRepo, stdio: 'ignore' });
+    writeFileSync(join(childRepo, 'child.txt'), 'child\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: childRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'child init'], { cwd: childRepo, stdio: 'ignore' });
+    const nestedSub = join(childRepo, 'sub');
+    mkdirSync(nestedSub, { recursive: true });
+    expect(findScaffoldRoot(childRepo)).toBeNull();
+    expect(findScaffoldRoot(nestedSub)).toBeNull();
+
+    const wtDir = join(dir, 'nested-wt');
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(join(wtDir, '.git'), 'gitdir: ../fake-gitdir\n', 'utf8');
+    expect(findScaffoldRoot(wtDir)).toBeNull();
+
+    // 4. Failed `git status` while HEAD works must report dirty_count: null / status_ok: false and "working tree status unknown"
+    if (process.platform !== 'win32') {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const shimDir = mkdtempSync(join(tmpdir(), 'osc-git-status-fail-'));
+      tempRoots.push(shimDir);
+      const shimGit = join(shimDir, 'git');
+      writeFileSync(
+        shimGit,
+        `#!/bin/sh\nif [ "$1" = "status" ]; then echo "fatal: index corrupt" >&2; exit 128; fi\nexec "${realGit}" "$@"\n`,
+        'utf8',
+      );
+      chmodSync(shimGit, 0o755);
+      const origPath = process.env.PATH ?? '';
+      try {
+        process.env.PATH = `${shimDir}:${origPath}`;
+        const obs = observeGitState(dir);
+        expect(obs.is_git_repo).toBe(true);
+        expect(obs.status_ok).toBe(false);
+        expect(obs.dirty_count).toBeNull();
+        const packet = compileResume(dir).packet;
+        expect(packet).toContain('working tree status unknown');
+        expect(packet).not.toContain('clean working tree');
+      } finally {
+        process.env.PATH = origPath;
+      }
+    }
+  });
+
+  it('hardens timeouts, Setext headings, cross-branch runs, diff drivers, damaged receipts, latest.json symlink swaps, and Windows command resolution', () => {
+    // 1. Timed-out child that traps SIGTERM and exits 0 MUST record FAIL (exit 124), never PASS
+    if (process.platform !== 'win32') {
+      const timeoutDir = gitRepoFixture();
+      const timed = runObservedCheck(
+        timeoutDir,
+        [process.execPath, '-e', 'process.on("SIGTERM", () => process.exit(0)); setTimeout(() => {}, 10000);'],
+        { timeoutMs: 250 },
+      );
+      expect(timed.receipt.status).toBe('fail');
+      expect(timed.receipt.exit_code).toBe(124);
+      expect(timed.receipt.output_tail).toMatch(/timed out/i);
+      const timeoutHandoff = execFileSync(tsx, [cli, 'handoff'], { cwd: timeoutDir, encoding: 'utf8' });
+      expect(timeoutHandoff).toContain('FAIL');
+      expect(timeoutHandoff).not.toContain('can be skipped on this checkout');
+    }
+
+    // 2. Setext underlined headings (--- and ===) remain byte-for-byte intact when updating ## State
+    const setextDir = gitRepoFixture();
+    writeFileSync(
+      join(setextDir, '.osc/handover.md'),
+      [
+        '# Shift Handover',
+        '',
+        '## State',
+        '',
+        'Initial state.',
+        '',
+        'Rollback',
+        '---',
+        'Revert migration 042.',
+        '',
+        'Appendix',
+        '===',
+        'Extra reference.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const setextCli = spawnSync(tsx, [cli, 'handover', '--state', 'Updated state'], { cwd: setextDir, encoding: 'utf8' });
+    expect(setextCli.status, setextCli.stderr).toBe(0);
+    const setextContent = readFileSync(join(setextDir, '.osc/handover.md'), 'utf8');
+    expect(setextContent).toContain('Updated state');
+    expect(setextContent).toContain('\n\nRollback\n---\nRevert migration 042.\n');
+    expect(setextContent).toContain('\n\nAppendix\n===\nExtra reference.\n');
+    expect(readShiftHandover(setextDir).sections.state).toBe('Updated state');
+
+    // Setext H1 directly after ## State preserves separating blank line so state text does not merge into heading
+    writeFileSync(
+      join(setextDir, '.osc/handover.md'),
+      '## State\n\nOld\n\nAppendix\n===\nKeep me.\n',
+      'utf8',
+    );
+    writeShiftHandover(setextDir, { state: 'Fresh state' });
+    const afterH1 = readFileSync(join(setextDir, '.osc/handover.md'), 'utf8');
+    expect(afterH1).toBe('## State\n\nFresh state\n\nAppendix\n===\nKeep me.\n');
+
+    // 3. Branch switch during check (A -> B) excludes conflicting receipt from branch B (and A) in get_shift, handoff, and status
+    const switchDir = gitRepoFixture();
+    execFileSync('git', ['checkout', '-b', 'feat/branch-a'], { cwd: switchDir, stdio: 'ignore' });
+    const switchRes = spawnSync(
+      tsx,
+      [cli, 'check', '--', process.execPath, '-e', 'const { execFileSync } = require("node:child_process"); console.log("SECRET_OUTPUT_FROM_A"); execFileSync("git", ["checkout", "-b", "feat/branch-b"], { stdio: "ignore" });'],
+      { cwd: switchDir, encoding: 'utf8' },
+    );
+    expect(switchRes.status, switchRes.stderr).toBe(0);
+    const shiftOnB = callMcpTool('get_shift', {}, { root: switchDir }) as { observed_checks: unknown[] };
+    expect(shiftOnB.observed_checks).toEqual([]);
+    const handoffOnB = execFileSync(tsx, [cli, 'handoff'], { cwd: switchDir, encoding: 'utf8' });
+    expect(handoffOnB).not.toContain('SECRET_OUTPUT_FROM_A');
+    const statusOnB = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: switchDir, encoding: 'utf8' })) as { checks: { total: number } };
+    expect(statusOnB.checks.total).toBe(0);
+
+    // 4. Configured Git diff driver & textconv cannot make changed inputs appear unchanged
+    if (process.platform !== 'win32') {
+      const diffDir = gitRepoFixture();
+      writeFileSync(join(diffDir, '.gitattributes'), '*.txt diff=constdrv\n', 'utf8');
+      writeFileSync(join(diffDir, 'const-diff.sh'), '#!/bin/sh\necho "CONSTANT_DRIVER_OUTPUT"\n', 'utf8');
+      chmodSync(join(diffDir, 'const-diff.sh'), 0o755);
+      execFileSync('git', ['config', 'diff.constdrv.command', join(diffDir, 'const-diff.sh')], { cwd: diffDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'diff.constdrv.textconv', join(diffDir, 'const-diff.sh')], { cwd: diffDir, stdio: 'ignore' });
+      execFileSync('git', ['add', '.gitattributes', 'const-diff.sh'], { cwd: diffDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add const diff driver'], { cwd: diffDir, stdio: 'ignore' });
+
+      writeFileSync(join(diffDir, 'app.txt'), 'dirty-revision-1\n', 'utf8');
+      execFileSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'process.exit(0)'], { cwd: diffDir, stdio: 'ignore' });
+      writeFileSync(join(diffDir, 'app.txt'), 'dirty-revision-2-completely-different\n', 'utf8');
+      const afterEdit = compileResume(diffDir);
+      expect(afterEdit.summary.observed_checks[0]?.snapshot_status).toBe('changed');
+    }
+
+    // 5. Malformed check receipt missing recorded_at does not crash handoff/status and reports diagnostic
+    const damagedDir = gitRepoFixture();
+    runObservedCheck(damagedDir, [process.execPath, '-e', 'process.exit(0)']);
+    writeFileSync(
+      join(damagedDir, '.osc/state/checks/aaa-damaged.json'),
+      JSON.stringify({ schema: CHECK_RECEIPT_SCHEMA, command: 'broken-check', branch: 'main' }),
+      'utf8',
+    );
+    const damagedHandoff = execFileSync(tsx, [cli, 'handoff'], { cwd: damagedDir, encoding: 'utf8' });
+    expect(damagedHandoff).toContain('skipped 1 damaged check receipt');
+    const damagedStatus = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: damagedDir, encoding: 'utf8' })) as {
+      checks: { total: number; damaged_skipped?: number };
+    };
+    expect(damagedStatus.checks.total).toBe(1);
+    expect(damagedStatus.checks.damaged_skipped).toBe(1);
+
+    // 6. Post-run symlink swap on latest.json is refused and external target stays untouched
+    const symDir = gitRepoFixture();
+    const outsideTarget = join(mkdtempSync(join(tmpdir(), 'osc-latest-outside-')), 'victim.txt');
+    tempRoots.push(resolve(outsideTarget, '..'));
+    writeFileSync(outsideTarget, 'UNTOUCHED', 'utf8');
+    expect(() =>
+      runObservedCheck(symDir, [
+        process.execPath,
+        '-e',
+        `const fs = require("node:fs"); const p = ${JSON.stringify(join(symDir, '.osc/state/checks/latest.json'))}; try { fs.unlinkSync(p); } catch {} fs.symlinkSync(${JSON.stringify(outsideTarget)}, p);`,
+      ]),
+    ).toThrow(/symlink/i);
+    expect(readFileSync(outsideTarget, 'utf8')).toBe('UNTOUCHED');
+
+    // 7. Windows command resolution respects PATH order, preserves stock npm.cmd prefix lookup, and escapes %ENV% without carets inside quotes
+    const fakeFiles = new Set([
+      'C:\\custom-npm\\npm.cmd',
+      'C:\\Program Files\\nodejs\\node.exe',
+      'C:\\Program Files\\nodejs\\npm.cmd',
+      'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js',
+      'C:\\tools\\my-check.cmd',
+    ]);
+    const customNpm = resolveCheckCommand('npm', ['test'], {
+      platform: 'win32',
+      pathEnv: 'C:\\custom-npm;C:\\Program Files\\nodejs',
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      comSpec: 'C:\\Windows\\System32\\cmd.exe',
+      exists: (p) => fakeFiles.has(p),
+    });
+    expect(customNpm.command).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(customNpm.argv[3]).toContain('C:\\custom-npm\\npm.cmd');
+
+    const stockNpm = resolveCheckCommand('npm', ['test'], {
+      platform: 'win32',
+      pathEnv: 'C:\\Program Files\\nodejs;C:\\custom-npm',
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      comSpec: 'C:\\Windows\\System32\\cmd.exe',
+      exists: (p) => fakeFiles.has(p),
+    });
+    expect(stockNpm.command).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(stockNpm.argv[3]).toContain('"C:\\Program Files\\nodejs\\npm.cmd"');
+
+    const cmdArgs = resolveCheckCommand('my-check', ['A&B', 'two words', '%OS%', '--filter=fast'], {
+      platform: 'win32',
+      pathEnv: 'C:\\tools',
+      comSpec: 'C:\\Windows\\System32\\cmd.exe',
+      exists: (p) => fakeFiles.has(p),
+    });
+    expect(cmdArgs.windowsVerbatim).toBe(true);
+    expect(cmdArgs.argv[3]).toContain('"A&B"');
+    expect(cmdArgs.argv[3]).not.toContain('A^&B');
+    expect(cmdArgs.argv[3]).toContain('"two words"');
+    expect(cmdArgs.argv[3]).toContain('^%"OS"^%');
+    expect(cmdArgs.argv[3]).not.toContain('"%OS%"');
+    expect(cmdArgs.argv[3]).toContain('"--filter=fast"');
+
+    // 8. Branch-conflicted check stores separately and NEVER overwrites destination branch's existing failure receipt
+    const preserveDir = gitRepoFixture();
+    execFileSync('git', ['checkout', '-b', 'feat/branch-b'], { cwd: preserveDir, stdio: 'ignore' });
+    const sharedCmd = [process.execPath, '-e', 'if (process.env.SWITCH_TO_B) { require("node:child_process").execFileSync("git", ["checkout", "feat/branch-b"], { stdio: "ignore" }); process.exit(0); } process.exit(1);'];
+    const failOnB = runObservedCheck(preserveDir, sharedCmd);
+    expect(failOnB.receipt.status).toBe('fail');
+    execFileSync('git', ['checkout', '-b', 'feat/branch-a'], { cwd: preserveDir, stdio: 'ignore' });
+    process.env.SWITCH_TO_B = '1';
+    try {
+      const conflicted = runObservedCheck(preserveDir, sharedCmd);
+      expect(conflicted.receipt.branch_conflict).toBe(true);
+      expect(conflicted.receiptPath).toContain('conflict--');
+    } finally {
+      delete process.env.SWITCH_TO_B;
+    }
+    const statusAfterConflict = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: preserveDir, encoding: 'utf8' })) as {
+      checks: { total: number; failing: number };
+    };
+    expect(statusAfterConflict.checks.total).toBe(1);
+    expect(statusAfterConflict.checks.failing).toBe(1);
+
+    // 9. Damaged receipts with inconsistent status/exit_code or numeric head_sha are rejected with diagnostic and never crash
+    const corruptDir = gitRepoFixture();
+    runObservedCheck(corruptDir, [process.execPath, '-e', 'process.exit(0)']);
+    const headNow = observeGitState(corruptDir);
+    writeFileSync(
+      join(corruptDir, '.osc/state/checks/bad-status-code.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        command: 'lying-pass',
+        recorded_at: '2026-12-07T18:00:00.000Z',
+        branch: 'main',
+        handover_scope_branch: 'main',
+        status: 'pass',
+        exit_code: 3,
+        working_tree_fingerprint: headNow.working_tree_fingerprint,
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(corruptDir, '.osc/state/checks/bad-head-sha.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        command: 'bad-sha',
+        recorded_at: '2026-12-07T18:00:01.000Z',
+        branch: 'main',
+        handover_scope_branch: 'main',
+        status: 'pass',
+        exit_code: 0,
+        head_sha: 12345,
+        working_tree_fingerprint: headNow.working_tree_fingerprint,
+      }),
+      'utf8',
+    );
+    const corruptStatus = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: corruptDir, encoding: 'utf8' })) as {
+      checks: { total: number; damaged_skipped?: number };
+    };
+    expect(corruptStatus.checks.total).toBe(1);
+    expect(corruptStatus.checks.damaged_skipped).toBe(2);
+    const corruptHandoff = execFileSync(tsx, [cli, 'handoff'], { cwd: corruptDir, encoding: 'utf8' });
+    expect(corruptHandoff).not.toContain('lying-pass');
+    expect(corruptHandoff).toContain('skipped 2 damaged check receipt');
+
+    // 10. Indented 4-space code example before `---` does NOT become an editable Setext section
+    const indentCodeDir = gitRepoFixture();
+    writeFileSync(
+      join(indentCodeDir, '.osc/handover.md'),
+      [
+        '# Shift Handover',
+        '',
+        '## State',
+        '',
+        'Working.',
+        '',
+        '# Appendix',
+        '',
+        '    Next Step',
+        '---',
+        'Keep these appendix instructions untouched.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(readShiftHandover(indentCodeDir).sections.next_step).toBe('');
+    execFileSync(tsx, [cli, 'handover', '--next', 'Run real next step'], { cwd: indentCodeDir, stdio: 'ignore' });
+    const afterIndentPatch = readFileSync(join(indentCodeDir, '.osc/handover.md'), 'utf8');
+    expect(afterIndentPatch).toContain('    Next Step\n---\nKeep these appendix instructions untouched.\n');
+    expect(readShiftHandover(indentCodeDir).sections.next_step).toBe('Run real next step');
+
+    // 11. Unidentified check (both Git probes fail) never leaks into detached-HEAD history after Git recovers
+    if (process.platform !== 'win32') {
+      const unidDir = gitRepoFixture();
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: unidDir, encoding: 'utf8' }).trim();
+      const failGitDir = mkdtempSync(join(tmpdir(), 'osc-git-allfail-'));
+      tempRoots.push(failGitDir);
+      const failGit = join(failGitDir, 'git');
+      writeFileSync(failGit, '#!/bin/sh\necho "fatal: git unavailable" >&2\nexit 128\n', 'utf8');
+      chmodSync(failGit, 0o755);
+      const origPath = process.env.PATH ?? '';
+      try {
+        process.env.PATH = `${failGitDir}:${origPath}`;
+        const unid = runObservedCheck(unidDir, [process.execPath, '-e', 'console.log("UNIDENTIFIED_CHECK")']);
+        expect(unid.receipt.branch_identity).toBe('unavailable');
+        expect(unid.receipt.branch_conflict).toBe(true);
+      } finally {
+        process.env.PATH = origPath;
+      }
+      execFileSync('git', ['checkout', '--detach', sha], { cwd: unidDir, stdio: 'ignore' });
+      const detachedShift = callMcpTool('get_shift', {}, { root: unidDir }) as { observed_checks: unknown[] };
+      expect(detachedShift.observed_checks).toEqual([]);
+    }
+  }, 15_000);
+
+  it('ignores list-contained Setext headings, hashes lossless long cwds, and isolates legacy detached vs non-Git receipts', () => {
+    // 12. Setext heading inside a Markdown list item must NOT capture following top-level appendix text
+    const listHeadingDir = gitRepoFixture();
+    writeFileSync(
+      join(listHeadingDir, '.osc/handover.md'),
+      [
+        '# Shift Handover',
+        '',
+        '## State',
+        '',
+        'In progress.',
+        '',
+        '# Appendix',
+        '',
+        '- Example list item:',
+        '  Next Step',
+        '  ---',
+        '',
+        'Top-level appendix paragraph that must survive byte-for-byte.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(readShiftHandover(listHeadingDir).sections.next_step).toBe('');
+    execFileSync(tsx, [cli, 'handover', '--next', 'Ship real next step'], { cwd: listHeadingDir, stdio: 'ignore' });
+    const afterListPatch = readFileSync(join(listHeadingDir, '.osc/handover.md'), 'utf8');
+    expect(afterListPatch).toContain('- Example list item:\n  Next Step\n  ---\n\nTop-level appendix paragraph that must survive byte-for-byte.\n');
+    expect(readShiftHandover(listHeadingDir).sections.next_step).toBe('Ship real next step');
+
+    // 13. Long sibling subdirectories sharing a >120-char prefix must produce distinct check receipt files
+    const longCwdDir = gitRepoFixture();
+    const sharedPrefix = join('packages', 'a'.repeat(50), 'b'.repeat(50), 'c'.repeat(35));
+    const pkgA = join(longCwdDir, sharedPrefix, 'pkg-a');
+    const pkgB = join(longCwdDir, sharedPrefix, 'pkg-b');
+    mkdirSync(pkgA, { recursive: true });
+    mkdirSync(pkgB, { recursive: true });
+    const resA = runObservedCheck(longCwdDir, [process.execPath, '-e', 'process.exit(process.cwd().endsWith("pkg-a") ? 1 : 0)'], { cwd: pkgA });
+    const resB = runObservedCheck(longCwdDir, [process.execPath, '-e', 'process.exit(process.cwd().endsWith("pkg-a") ? 1 : 0)'], { cwd: pkgB });
+    expect(resA.receiptPath).not.toBe(resB.receiptPath);
+    const longCwdStatus = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: longCwdDir, encoding: 'utf8' })) as {
+      checks: { total: number; passing: number; failing: number };
+    };
+    expect(longCwdStatus.checks.total).toBe(2);
+    expect(longCwdStatus.checks.passing).toBe(1);
+    expect(longCwdStatus.checks.failing).toBe(1);
+
+    // 14. Legacy v0.37 non-Git receipt (branch: null, head_sha: null, no branch_identity) is excluded on detached HEAD,
+    //     and named-branch receipts are excluded when a notebook is evaluated outside Git
+    const legacyDetachedDir = gitRepoFixture();
+    const detSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: legacyDetachedDir, encoding: 'utf8' }).trim();
+    mkdirSync(join(legacyDetachedDir, '.osc/state/checks'), { recursive: true });
+    writeFileSync(
+      join(legacyDetachedDir, '.osc/state/checks/legacy-nongit.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        command: 'legacy-nongit-cmd',
+        recorded_at: '2026-12-07T18:00:00.000Z',
+        branch: null,
+        head_sha: null,
+        status: 'pass',
+        exit_code: 0,
+        working_tree_fingerprint: null,
+      }),
+      'utf8',
+    );
+    execFileSync('git', ['checkout', '--detach', detSha], { cwd: legacyDetachedDir, stdio: 'ignore' });
+    expect(evaluateCheckReceipts(legacyDetachedDir)).toEqual([]);
+
+    const copiedNonGit = mkdtempSync(join(tmpdir(), 'osc-copied-nongit-'));
+    tempRoots.push(copiedNonGit);
+    initializeCleanScaffold({ target: copiedNonGit, instructions: 'none', skill: 'none' });
+    mkdirSync(join(copiedNonGit, '.osc/state/checks'), { recursive: true });
+    writeFileSync(
+      join(copiedNonGit, '.osc/state/checks/copied-branch.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        command: 'from-git-branch',
+        recorded_at: '2026-12-07T18:00:00.000Z',
+        branch: 'feat/copied',
+        head_sha: detSha,
+        status: 'pass',
+        exit_code: 0,
+        working_tree_fingerprint: 'abcdef0123456789',
+      }),
+      'utf8',
+    );
+    expect(evaluateCheckReceipts(copiedNonGit)).toEqual([]);
+  });
+
+  it('preserves lazy list continuations, single-dash Setext headings, thematic breaks, dot-prefixed dirs, and redacted receipt filenames', () => {
+    // 1. Wrapped lazy list paragraph followed by blank line and indented Next Step Setext must NOT overwrite trailing appendix
+    const lazyListDir = gitRepoFixture();
+    writeFileSync(
+      join(lazyListDir, '.osc/handover.md'),
+      [
+        '# Shift Handover — main',
+        '',
+        '## State',
+        '',
+        'In progress.',
+        '',
+        '# Notes',
+        '',
+        '- First line of list paragraph',
+        'wrapped lazy continuation line',
+        '',
+        '  Next Step',
+        '  ---',
+        '',
+        'Trailing appendix paragraph that must survive byte-for-byte.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(readShiftHandover(lazyListDir).sections.next_step).toBe('');
+    execFileSync(tsx, [cli, 'handover', '--next', 'Real top-level next step'], { cwd: lazyListDir, stdio: 'ignore' });
+    const afterLazy = readFileSync(join(lazyListDir, '.osc/handover.md'), 'utf8');
+    expect(afterLazy).toContain('- First line of list paragraph\nwrapped lazy continuation line\n\n  Next Step\n  ---\n\nTrailing appendix paragraph that must survive byte-for-byte.\n');
+    expect(readShiftHandover(lazyListDir).sections.next_step).toBe('Real top-level next step');
+
+    // 2. Single-dash Setext underline (`Appendix\n-`) and `- - -` thematic break before `Appendix\n---` preserve Appendix on --state update
+    const singleDashDir = gitRepoFixture();
+    writeFileSync(
+      join(singleDashDir, '.osc/handover.md'),
+      [
+        '# Shift Handover — main',
+        '',
+        '## State',
+        '',
+        'Old state.',
+        '',
+        'Appendix',
+        '-',
+        'Keep single-dash appendix body.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    execFileSync(tsx, [cli, 'handover', '--state', 'Updated state'], { cwd: singleDashDir, stdio: 'ignore' });
+    const afterSingleDash = readFileSync(join(singleDashDir, '.osc/handover.md'), 'utf8');
+    expect(afterSingleDash).toContain('Appendix\n-\nKeep single-dash appendix body.\n');
+    expect(readShiftHandover(singleDashDir).sections.state).toBe('Updated state');
+
+    const thematicDir = gitRepoFixture();
+    writeFileSync(
+      join(thematicDir, '.osc/handover.md'),
+      [
+        '# Shift Handover — main',
+        '',
+        '## State',
+        '',
+        'Old state.',
+        '',
+        '- - -',
+        'Appendix',
+        '---',
+        'Keep post-thematic appendix body.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    execFileSync(tsx, [cli, 'handover', '--state', 'Updated thematic state'], { cwd: thematicDir, stdio: 'ignore' });
+    const afterThematic = readFileSync(join(thematicDir, '.osc/handover.md'), 'utf8');
+    expect(afterThematic).toContain('Appendix\n---\nKeep post-thematic appendix body.\n');
+    expect(readShiftHandover(thematicDir).sections.state).toBe('Updated thematic state');
+
+    // 3. Valid in-repo directories starting with `..` (..fixtures/a, ..fixtures/b) produce distinct receipts from `.` root
+    const dotDir = gitRepoFixture();
+    const fixA = join(dotDir, '..fixtures', 'a');
+    const fixB = join(dotDir, '..fixtures', 'b');
+    mkdirSync(fixA, { recursive: true });
+    mkdirSync(fixB, { recursive: true });
+    const rRoot = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: dotDir });
+    const rA = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(1)'], { cwd: fixA });
+    const rB = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: fixB });
+    expect(new Set([rRoot.receiptPath, rA.receiptPath, rB.receiptPath]).size).toBe(3);
+
+    // 4. Receipt filename uses the redacted display cwd prefix so sensitive segments (e.g. /home/mock-user/) never leak in filename
+    const redactedCwdDir = join(dotDir, 'examples', 'home', 'mock-user', 'notes');
+    mkdirSync(redactedCwdDir, { recursive: true });
+    const rRedacted = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: redactedCwdDir });
+    expect(rRedacted.receipt.cwd).not.toContain('mock-user');
+    expect(rRedacted.receiptPath).not.toContain('mock-user');
+
+    // 5. List-marker fence (`- ~~~`), list-marker heading (`- # Checkpoint`), and 5-space bullet code block (`-     run-check`)
+    //    must preserve following top-level Appendix sections byte-for-byte
+    const listFenceAppendixDir = gitRepoFixture();
+    writeFileSync(
+      join(listFenceAppendixDir, '.osc/handover.md'),
+      [
+        '## State',
+        '',
+        'Old.',
+        '',
+        '- ~~~',
+        '  first example',
+        '  ~~~',
+        '',
+        '## Appendix',
+        '',
+        '~~~',
+        'keep this example',
+        '~~~',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    execFileSync(tsx, [cli, 'handover', '--state', 'Updated'], { cwd: listFenceAppendixDir, stdio: 'ignore' });
+    const afterListFence = readFileSync(join(listFenceAppendixDir, '.osc/handover.md'), 'utf8');
+    expect(afterListFence).toContain('## Appendix\n\n~~~\nkeep this example\n~~~\n');
+    expect(readShiftHandover(listFenceAppendixDir).sections.state).toBe('Updated');
+
+    const listHeadingAppendixDir = gitRepoFixture();
+    writeFileSync(
+      join(listHeadingAppendixDir, '.osc/handover.md'),
+      ['## State', '', '- # Checkpoint', 'Appendix', '---', 'Keep this appendix.', ''].join('\n'),
+      'utf8',
+    );
+    execFileSync(tsx, [cli, 'handover', '--state', 'Updated.'], { cwd: listHeadingAppendixDir, stdio: 'ignore' });
+    const afterListHeading = readFileSync(join(listHeadingAppendixDir, '.osc/handover.md'), 'utf8');
+    expect(afterListHeading).toContain('Appendix\n---\nKeep this appendix.\n');
+
+    const fiveSpaceBulletDir = gitRepoFixture();
+    writeFileSync(
+      join(fiveSpaceBulletDir, '.osc/handover.md'),
+      ['## State', '', 'Active.', '', '-     run-check', '', '  Next Step', '  ---', '', 'Keep this appendix.', ''].join('\n'),
+      'utf8',
+    );
+    expect(readShiftHandover(fiveSpaceBulletDir).sections.next_step).toBe('');
+    execFileSync(tsx, [cli, 'handover', '--next', 'Real next'], { cwd: fiveSpaceBulletDir, stdio: 'ignore' });
+    const afterFiveSpace = readFileSync(join(fiveSpaceBulletDir, '.osc/handover.md'), 'utf8');
+    expect(afterFiveSpace).toContain('-     run-check\n\n  Next Step\n  ---\n\nKeep this appendix.\n');
+
+    // 6. On POSIX, valid relative directories beginning with `C:` (C:fixtures/a, C:fixtures/b) get distinct receipts from `.`
+    if (process.platform !== 'win32') {
+      const colonA = join(dotDir, 'C:fixtures', 'a');
+      const colonB = join(dotDir, 'C:fixtures', 'b');
+      mkdirSync(colonA, { recursive: true });
+      mkdirSync(colonB, { recursive: true });
+      const rcRoot = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: dotDir });
+      const rcA = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(1)'], { cwd: colonA });
+      const rcB = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: colonB });
+      expect(new Set([rcRoot.receiptPath, rcA.receiptPath, rcB.receiptPath]).size).toBe(3);
+    }
+  }, 20_000);
 });

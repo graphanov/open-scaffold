@@ -1,3 +1,5 @@
+# Ephemeral local state, check receipts, and captured session logs (never committed)
+state/
+# Migration safeguards for pre-v0.40.0 local files (never accidentally stage)
 tasks.db*
 cockpit.json
-state/

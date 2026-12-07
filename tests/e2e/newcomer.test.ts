@@ -1,16 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { buildAndPackIsolated } from '../helpers/isolated-pack.js';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const npx = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 
 async function localPackageRegistry(tarball: string, manifestPath: string): Promise<{ process: ChildProcess; url: string }> {
-  // npm needs a registry manifest to resolve a versioned npx command. Serve only
-  // our packed artifact on loopback, then shut this registry down before resume.
   const registry = spawn(process.execPath, ['--input-type=module', '-e', `
     import { createServer } from 'node:http';
     import { readFileSync } from 'node:fs';
@@ -37,103 +35,112 @@ async function localPackageRegistry(tarball: string, manifestPath: string): Prom
   return { process: registry, url: `http://127.0.0.1:${port}` };
 }
 
-describe('npm-only newcomer handoff', () => {
-  it('runs the packed CLI in two fresh sessions, preserves progress, and closes a verifiable chain', async () => {
-    const work = mkdtempSync(join(tmpdir(), 'osc-newcomer-'));
-    const project = join(work, 'project');
+describe('npm-only newcomer handoff (v0.40.0)', () => {
+  it('runs packed CLI and 3-tool MCP bridge end-to-end across two sessions offline', async () => {
+    const version = (JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { version: string }).version;
+    const work = mkdtempSync(join(tmpdir(), 'osc-newcomer-v040-'));
     const cache = join(work, 'npm-cache');
-    const userconfig = join(work, 'npmrc');
-    mkdirSync(project);
-    writeFileSync(userconfig, '');
-    const env = { ...process.env, npm_config_cache: cache, NPM_CONFIG_CACHE: cache, npm_config_userconfig: userconfig, NPM_CONFIG_USERCONFIG: userconfig };
+    const packDir = join(work, 'pack');
+    const installDir = join(work, 'installed');
+    const project = join(work, 'project');
+    mkdirSync(packDir, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    mkdirSync(project, { recursive: true });
+
+    const env = { ...process.env, npm_config_cache: cache, NPM_CONFIG_CACHE: cache };
     let registry: ChildProcess | undefined;
-    const runNpm = (args: string[], cwd: string) => execFileSync(npm, args, {
-      cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-      ...(process.platform === 'win32' ? { shell: true } : {}),
-    });
+    const packed = buildAndPackIsolated();
+    const runNpm = (args: string[], cwd: string) =>
+      execFileSync(npm, args, {
+        cwd,
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        ...(process.platform === 'win32' ? { shell: true } : {}),
+      });
+
     try {
-      // The normal pack lifecycle builds the artifact. The isolated loopback
-      // registry installs that exact package through the normal transient npm path.
-      const [pack] = JSON.parse(runNpm(['pack', '--json', '--pack-destination', work], repoRoot)) as Array<{ filename: string }>;
-      const tarball = join(work, pack.filename);
-      const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { version: string };
-      const local = await localPackageRegistry(tarball, join(repoRoot, 'package.json'));
-      registry = local.process;
-      Object.assign(env, { npm_config_registry: local.url, NPM_CONFIG_REGISTRY: local.url });
-      const osc = (args: string[]) => runNpm(['exec', '--yes', '--package', `open-scaffold@${pkg.version}`, '--', 'open-scaffold', ...args], project);
-      // Handoff now suggests bare `osc` commands, which assume the CLI is on PATH.
-      // Install the packed artifact globally into an isolated prefix so the later
-      // sessions can run the suggested `osc ...` command offline.
-      const globalPrefix = join(work, 'global-prefix');
-      runNpm(['install', '-g', '--prefix', globalPrefix, `open-scaffold@${pkg.version}`], project);
-      const globalBin = join(globalPrefix, process.platform === 'win32' ? '' : 'bin');
-      const slug = 'first-record';
-      const onboarding = osc(['first-run', '--non-interactive', '--slug', slug, '--mission', 'Retain useful evidence between sessions.', '--goal', 'Create a verifiable first local record.']);
-      expect(onboarding).toContain(`osc handoff --plan ${slug}`);
-      expect(onboarding).not.toContain('https://github.com/graphanov/open-scaffold/blob/main/');
-      expect(onboarding).not.toContain('npx open-scaffold@latest');
-      expect(onboarding).not.toMatch(/npx\s+open-scaffold(?!@\d)/i);
-      // Later sessions have only their previously populated npm cache and the
-      // isolated global install. There is no registry, project node_modules, or
-      // source runner available.
+      const started = await localPackageRegistry(packed.tarballPath, join(repoRoot, 'package.json'));
+      registry = started.process;
+      runNpm(['install', '--prefix', installDir, '--registry', started.url, '--no-audit', '--no-fund', `open-scaffold@${version}`], installDir);
+      // Shut down registry before running any commands to prove 100% offline execution.
       registry.kill();
       registry = undefined;
-      Object.assign(env, { npm_config_offline: 'true', NPM_CONFIG_OFFLINE: 'true' });
-      expect(existsSync(join(project, 'node_modules'))).toBe(false);
-      const planPath = join(project, `.osc/plans/active/${slug}.md`);
-      const evidenceFile = readdirSync(join(project, '.osc/releases')).find((file) => file.endsWith(`-${slug}.md`))!;
-      const evidencePath = join(project, '.osc/releases', evidenceFile);
-      const evidenceRef = `.osc/releases/${evidenceFile}`;
-      const validation = osc(['plan', 'validate', slug, '--strict']);
-      const initial = readFileSync(planPath, 'utf8');
-      writeFileSync(planPath, initial.replace('- [ ] Mission is defined without the `mission:unset` marker.', `- [x] Mission is defined without the \`mission:unset\` marker. | Evidence: ${evidenceRef}`));
-      writeFileSync(evidencePath, readFileSync(evidencePath, 'utf8').replace('- Pending: replace this line with real command output before closing the plan.', `- Mission is defined. Plan validation exited 0:\n\n\`\`\`text\n${validation.trim()}\n\`\`\`\n\n- Next session: review the two remaining structural criteria before closure.`));
-      // A different active task makes the explicit identity meaningful. Every
-      // npm exec invocation starts a new CLI process with no chat memory.
-      osc(['plan', 'new', 'other-task', '--stage', 'active']);
-      const resumed = JSON.parse(osc(['handoff', '--plan', slug, '--json']));
-      expect(resumed.mission.defined).toBe(true);
-      expect(resumed.active_plan.slug).toBe(slug);
-      expect(resumed.active_plan.goal).toBe('Create a verifiable first local record.');
-      expect(resumed.active_plan.acceptance_criteria.map((criterion: { checked: boolean }) => criterion.checked)).toEqual([true, false, false]);
-      expect(resumed.other_active_plans).toContain('other-task');
-      expect(resumed.next_bounded_action).toBeTruthy();
-      const suggested = resumed.next_commands[0];
-      expect(suggested).toBe(`osc plan validate ${slug} --strict`);
-      const [, ...suggestedArgs] = suggested.split(/\s+/);
-      const globalOsc = join(globalBin, process.platform === 'win32' ? 'osc.cmd' : 'osc');
-      const suggestedOutput = execFileSync(globalOsc, suggestedArgs, {
-        cwd: project, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-        ...(process.platform === 'win32' ? { shell: true } : {}),
-      });
-      expect(suggestedOutput).toBe(validation);
-      expect(osc(['trace', slug])).toContain(evidenceFile);
 
-      const completed = readFileSync(planPath, 'utf8').replace(/^- \[ \] (.+)$/gm, `- [x] $1 | Evidence: ${evidenceRef}`);
-      writeFileSync(planPath, completed);
-      const review = readFileSync(evidencePath, 'utf8')
-        .replace('approval.status: blocked', 'approval.status: approved')
-        .replace('approval.rationale: First-run skeleton exists, but real work evidence has not been added yet.', 'approval.rationale: Mission, validation, evidence, and second-session handoff checked locally.');
-      writeFileSync(evidencePath, review);
-      osc(['close', slug, '--message', 'Verified local newcomer record and second-session handoff.']);
-      const closedValidation = execFileSync(npx, [`open-scaffold@${pkg.version}`, 'plan', 'validate', slug, '--strict'], {
-        cwd: project, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      const oscBin = join(installDir, 'node_modules', '.bin', process.platform === 'win32' ? 'osc.cmd' : 'osc');
+      const mcpBin = join(installDir, 'node_modules', '.bin', process.platform === 'win32' ? 'osc-mcp.cmd' : 'osc-mcp');
+      const osc = (args: string[], input?: string) =>
+        execFileSync(oscBin, args, {
+          cwd: project,
+          input,
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          ...(process.platform === 'win32' ? { shell: true } : {}),
+        });
+
+      execFileSync('git', ['init', '-b', 'feat/payments-auth'], { cwd: project, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'newcomer@example.test'], { cwd: project, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Newcomer'], { cwd: project, stdio: 'ignore' });
+      writeFileSync(join(project, 'ledger.mjs'), 'export const add = (a, b) => a + b;\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: project, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: project, stdio: 'ignore' });
+
+      // Session 1: init, start branch shift note, run check, then update shift note
+      osc(['init', '--non-interactive', '--instructions', 'agents', '--skill', 'repo']);
+      expect(existsSync(join(project, '.osc/context.md'))).toBe(true);
+      expect(existsSync(join(project, '.osc/handover.md'))).toBe(true);
+      expect(readFileSync(join(project, 'AGENTS.md'), 'utf8')).toContain(`open-scaffold@${version}`);
+
+      osc(['handover', '--state', 'Starting auth middleware', '--next', 'Run checks']);
+      osc(['check', '--', process.execPath, '-e', 'process.exit(0)']);
+      osc([
+        'handover',
+        '--state',
+        'Implemented auth middleware',
+        '--decision',
+        'Use short-lived bearer tokens',
+        '--dead-end',
+        'Shared mutable cache caused race',
+        '--next',
+        'Add concurrent refresh test',
+      ]);
+
+      // Session 2: fresh handoff sees branch shift note and handover-only check receipt
+      const handoff = osc(['handoff']);
+      expect(handoff).toContain('Implemented auth middleware');
+      expect(handoff).toContain('Shared mutable cache caused race');
+      expect(handoff).toContain('Add concurrent refresh test');
+      expect(handoff).toContain('differs only at handover path');
+      expect(handoff).toContain('Rerun guidance:');
+
+      const status = JSON.parse(osc(['status', '--json'])) as { initialized: boolean; checks: { handover_only_changed: number } };
+      expect(status.initialized).toBe(true);
+      expect(status.checks.handover_only_changed).toBe(1);
+
+      // Locked-down MCP bridge returns strictly the 3 Gear 1 tools and compact <= 6 KB handoff
+      const mcpList = JSON.parse(
+        execFileSync(mcpBin, ['--repo', project], {
+          cwd: project,
+          input: '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n',
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+          ...(process.platform === 'win32' ? { shell: true } : {}),
+        }).trim(),
+      ) as { result: { tools: Array<{ name: string }> } };
+      expect(mcpList.result.tools.map((t) => t.name)).toEqual(['get_handoff', 'get_shift', 'get_status']);
+
+      const mcpHandoffRaw = execFileSync(mcpBin, ['--repo', project], {
+        cwd: project,
+        input: '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_handoff","arguments":{}}}\n',
+        encoding: 'utf8',
+        stdio: ['pipe', 'pipe', 'pipe'],
         ...(process.platform === 'win32' ? { shell: true } : {}),
-      });
-      expect(closedValidation).toBe(validation);
-      expect(readFileSync(join(project, `.osc/plans/done/${slug}.md`), 'utf8')).toMatch(/## Status\s+done\b/);
-      writeFileSync(evidencePath, readFileSync(evidencePath, 'utf8').replace(`.osc/plans/active/${slug}.md`, `.osc/plans/done/${slug}.md`));
-      const chain = JSON.parse(osc(['verify', '--evidence-chain', '--plan', slug, '--strict', '--json']));
-      expect(chain).toHaveLength(1);
-      expect(chain[0].plan_slug).toBe(slug);
-      expect(chain[0].links.every((link: { status: string }) => link.status === 'intact')).toBe(true);
-      const closed = readFileSync(join(project, `.osc/plans/done/${slug}.md`), 'utf8');
-      osc(['first-run', '--non-interactive', '--slug', slug, '--mission', 'Preserve this mission.', '--goal', 'Preserve prior intent.']);
-      expect(existsSync(planPath)).toBe(false);
-      expect(readFileSync(join(project, `.osc/plans/done/${slug}.md`), 'utf8')).toBe(closed);
+      }).trim();
+      expect(Buffer.byteLength(mcpHandoffRaw, 'utf8')).toBeLessThanOrEqual(6000);
     } finally {
       registry?.kill();
+      packed.cleanup();
       rmSync(work, { recursive: true, force: true });
     }
-  }, 90_000);
+  }, 120_000);
 });
