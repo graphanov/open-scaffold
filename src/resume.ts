@@ -1,10 +1,10 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { dirname, join, posix, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
 import { buildAmbientTrustReport, type AmbientTrustReport } from './capture.js';
 import { redactPacketText } from './handoff.js';
 import { loadAcceptedImprovements, readFeedback } from './feedback.js';
 import { isInside } from './path-safety.js';
-import { inspectScaffold, parseChecklist, parsePlanFile, type ChecklistItem, type PlanSummary } from './scaffold.js';
+import { inspectScaffold, parseChecklist, parseMarkdownSections, parsePlanFile, type ChecklistItem, type PlanSummary } from './scaffold.js';
 import { evaluateCheckReceipts, observeGitState, readShiftHandover, type EvaluatedCheckReceipt, type ObservedGitState, type ShiftHandoverState } from './shift.js';
 
 export const RESUME_SCHEMA = 'open-scaffold.resume.v1';
@@ -103,10 +103,11 @@ interface RunStatusFile {
 const DEFAULT_AMBIENT_RECORD_LIMIT = 2;
 const SAFE_AMBIENT_SESSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 
-function planNumber(slug: string): number {
-  const match = slug.match(/^(\d+)-/);
-  return match ? Number(match[1]) : -1;
-}
+const isRegularEntry = (path: string, kind: 'file' | 'dir'): boolean => {
+  try { const st = lstatSync(path); return kind === 'file' ? st.isFile() : st.isDirectory(); } catch { return false; }
+};
+const tryRealpath = (path: string): string => { try { return realpathSync(resolve(path)); } catch { return resolve(path); } };
+const planNumber = (slug: string): number => Number(slug.match(/^(\d+)-/)?.[1] ?? -1);
 
 function pickActivePlan(actives: PlanSummary[], requested?: string): { picked: PlanSummary | null; others: string[] } {
   if (!actives.length) return { picked: null, others: [] };
@@ -122,49 +123,57 @@ function pickActivePlan(actives: PlanSummary[], requested?: string): { picked: P
   return { picked: sorted[0], others: sorted.slice(1).map((plan) => plan.slug) };
 }
 
-function missionDigest(root: string): string {
-  const candidates = [join(root, 'MISSION.md'), join(root, '.osc', 'context.md')];
-  const path = candidates.find((candidate) => {
-    if (!existsSync(candidate)) return false;
-    try {
-      if (candidate.endsWith('context.md') && !lstatSync(join(root, '.osc')).isDirectory()) return false;
-      if (!lstatSync(candidate).isFile()) return false;
-      return isInside(realpathSync(resolve(root)), realpathSync(candidate));
-    } catch {
-      return false;
-    }
+function missionDigest(root: string): { text: string; sourcePath: string | null } {
+  const candidates = [
+    { path: join(root, 'MISSION.md'), relPath: 'MISSION.md', isContext: false },
+    { path: join(root, '.osc', 'context.md'), relPath: '.osc/context.md', isContext: true },
+  ];
+  const source = candidates.find((c) => {
+    if (!isRegularEntry(c.path, 'file')) return false;
+    if (c.isContext && !isRegularEntry(join(root, '.osc'), 'dir')) return false;
+    try { return isInside(realpathSync(resolve(root)), realpathSync(c.path)); } catch { return false; }
   });
-  if (!path) return '';
-  const body = readFileSync(path, 'utf8')
-    .split(/\r?\n/)
-    .filter((line) => !/^#/.test(line.trim()))
-    .join('\n');
-  const paragraph = body.split(/\n\s*\n/).map((part) => part.trim()).find(Boolean) ?? '';
-  return redactPacketText(paragraph, 320);
+  if (!source) return { text: '', sourcePath: null };
+  const raw = readFileSync(source.path, 'utf8');
+  if (!source.isContext) {
+    const paragraph = raw.split(/\r?\n/).filter((l) => !/^#/.test(l.trim())).join('\n').split(/\n\s*\n/).map((p) => p.trim()).find(Boolean) ?? '';
+    return { text: redactPacketText(paragraph, 320), sourcePath: source.relPath };
+  }
+  const parts: string[] = [];
+  const sections = parseMarkdownSections(raw);
+  const firstHeadingLine = sections[0]?.line;
+  const preambleLines = (firstHeadingLine ? raw.split(/\r?\n/).slice(0, firstHeadingLine - 1) : raw.split(/\r?\n/))
+    .map((l) => l.trim()).filter((l) => l && !l.startsWith('#') && !l.startsWith('<!--'));
+  if (preambleLines.length) parts.push(redactPacketText(preambleLines.join(' '), 220));
+  for (const section of sections) {
+    const cleaned = section.body.split(/\r?\n/).map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('<!--') && !/^todo:/i.test(l.replace(/^[-*]\s+/, '')))
+      .map((l) => redactPacketText(l, MAX_RESUME_MAX_CHARS)).filter(Boolean);
+    if (!cleaned.length) continue;
+    if (/^constraints\b/i.test(section.heading)) {
+      parts.push(`Constraints:\n${cleaned.map((l) => (l.startsWith('-') || l.startsWith('*') ? l : `- ${l}`)).join('\n')}`);
+    } else if (!parts.length) {
+      parts.push(redactPacketText(cleaned.join(' '), 220));
+    }
+  }
+  return { text: parts.join('\n\n'), sourcePath: source.relPath };
 }
 
 function listAmendments(root: string, plan: PlanSummary | null): string[] {
-  if (!plan) return [];
-  const dir = join(root, dirname(plan.path));
-  if (!existsSync(dir)) return [];
+  const dir = plan ? join(root, dirname(plan.path)) : '';
+  if (!plan || !existsSync(dir)) return [];
   const pattern = new RegExp(`^${plan.slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-amendment-(\\d+)\\.md$`);
   return readdirSync(dir)
-    .map((name) => ({ name, match: name.match(pattern) }))
-    .filter((entry): entry is { name: string; match: RegExpMatchArray } => Boolean(entry.match))
-    .sort((a, b) => Number(a.match[1]) - Number(b.match[1]))
+    .flatMap((name) => { const m = name.match(pattern); return m ? [{ name, num: Number(m[1]) }] : []; })
+    .sort((a, b) => a.num - b.num)
     .map((entry) => entry.name.replace(/\.md$/, ''));
 }
 
 function listEvidence(root: string): string[] {
-  if (existsSync(join(root, '.osc')) && !lstatSync(join(root, '.osc')).isDirectory()) return [];
   const dir = join(root, '.osc', 'releases');
-  if (!existsSync(dir)) return [];
-  try { if (!lstatSync(dir).isDirectory()) return []; } catch { return []; }
+  if (!isRegularEntry(join(root, '.osc'), 'dir') || !isRegularEntry(dir, 'dir')) return [];
   return readdirSync(dir)
-    .filter((name) => name.endsWith('.md') && name !== 'README.md')
-    .filter((name) => {
-      try { return lstatSync(join(dir, name)).isFile(); } catch { return false; }
-    })
+    .filter((name) => name.endsWith('.md') && name !== 'README.md' && isRegularEntry(join(dir, name), 'file'))
     .sort()
     .map((name) => `.osc/releases/${name}`);
 }
@@ -217,11 +226,8 @@ function runPlanBinding(root: string, runDir: string, runId: string): RunPlanBin
 }
 
 function latestHarnessRun(root: string, plan: PlanSummary | null, allowLegacy: boolean): InternalResumeLatestRun | null {
-  if (!plan) return null;
-  if (existsSync(join(root, '.osc')) && !lstatSync(join(root, '.osc')).isDirectory()) return null;
   const dir = join(root, '.osc', 'runs');
-  if (!existsSync(dir)) return null;
-  try { if (!lstatSync(dir).isDirectory()) return null; } catch { return null; }
+  if (!plan || !isRegularEntry(join(root, '.osc'), 'dir') || !isRegularEntry(dir, 'dir')) return null;
   let best: InternalResumeLatestRun | null = null;
   let legacy: InternalResumeLatestRun | null = null;
   let hasPacket = false;
@@ -265,43 +271,28 @@ function latestHarnessRun(root: string, plan: PlanSummary | null, allowLegacy: b
   return best ?? (allowLegacy && !hasPacket ? legacy : null);
 }
 
-function ambientBoundary(): ResumeAmbientCapture['boundary'] {
-  return {
-    observed_transcript_evidence_only: true,
-    not_approval: true,
-    not_correctness_certification: true,
-    not_retry_authorization: true,
-    not_execution_authority: true,
-    not_spawn_authority: true,
-  };
-}
+const AMBIENT_BOUNDARY: ResumeAmbientCapture['boundary'] = {
+  observed_transcript_evidence_only: true,
+  not_approval: true,
+  not_correctness_certification: true,
+  not_retry_authorization: true,
+  not_execution_authority: true,
+  not_spawn_authority: true,
+};
 
 function ambientCapture(status: ResumeAmbientCapture['status'], records: AmbientTrustReport[], warnings: string[] = []): ResumeAmbientCapture {
-  return { status, records, warnings, boundary: ambientBoundary() };
-}
-
-function isSafeAmbientSessionSelector(value: string): boolean {
-  return SAFE_AMBIENT_SESSION_PATTERN.test(value) && !value.includes('/') && !value.includes('\\');
+  return { status, records, warnings, boundary: { ...AMBIENT_BOUNDARY } };
 }
 
 function ambientDirectory(root: string): string | null {
-  try {
-    const oscDir = join(root, '.osc');
-    if (!existsSync(oscDir) || !lstatSync(oscDir).isDirectory()) return null;
-    const stateDir = join(oscDir, 'state');
-    if (!existsSync(stateDir) || !lstatSync(stateDir).isDirectory()) return null;
-    const ambientDir = join(stateDir, 'ambient');
-    if (!existsSync(ambientDir) || !lstatSync(ambientDir).isDirectory()) return null;
-    return ambientDir;
-  } catch {
-    return null;
-  }
+  const dirs = [join(root, '.osc'), join(root, '.osc', 'state'), join(root, '.osc', 'state', 'ambient')];
+  return dirs.every((d) => isRegularEntry(d, 'dir')) ? dirs[2] : null;
 }
 
 function compileAmbientCapture(root: string, requestedSession?: string): ResumeAmbientCapture {
   const requested = requestedSession !== undefined;
   const selector = requestedSession?.trim();
-  if (requested && (!selector || !isSafeAmbientSessionSelector(selector))) {
+  if (requested && (!selector || !SAFE_AMBIENT_SESSION_PATTERN.test(selector) || selector.includes('/') || selector.includes('\\'))) {
     return ambientCapture('requested-unavailable', [], ['requested ambient session unavailable.']);
   }
 
@@ -362,10 +353,7 @@ interface NextAction {
   action: string;
   commands: string[];
 }
-
-function nextAction(action: string, ...commands: string[]): NextAction {
-  return { action, commands };
-}
+const nextAction = (action: string, ...commands: string[]): NextAction => ({ action, commands });
 
 function deriveNextAction(input: {
   scaffoldPresent: boolean;
@@ -382,6 +370,7 @@ function deriveNextAction(input: {
   observedChecks: EvaluatedCheckReceipt[];
 }): NextAction {
   const command = input.commandPrefix;
+  const slug = input.plan?.slug ?? '<plan-slug>';
   if (!input.scaffoldPresent) {
     return nextAction(`Run ${command} first-run to create the minimum work record.`, `${command} first-run`);
   }
@@ -393,78 +382,57 @@ function deriveNextAction(input: {
   }
   if (input.run && input.run.pending_gates > 0) {
     const gateId = input.run.pending_gate_ids[0] ?? '<gate-id>';
-    if (input.evidencePath) {
-      return nextAction(
-        `Pending gate ${gateId} remains unresolved: inspect and update existing evidence ${input.evidencePath} or the external coordinator; existence is not approval.`,
-        `${command} trace ${input.plan?.slug ?? '<plan-slug>'}`,
-      );
-    }
-    return nextAction(
-      `Record the answer for gate ${gateId} in evidence or the external coordinator, then continue from repo truth.`,
-      `${command} trace ${input.plan?.slug ?? '<plan-slug>'}`,
-      `${command} evidence new ${input.plan?.slug ?? '<plan-slug>'}`,
-    );
+    return input.evidencePath
+      ? nextAction(`Pending gate ${gateId} remains unresolved: inspect and update existing evidence ${input.evidencePath} or the external coordinator; existence is not approval.`, `${command} trace ${slug}`)
+      : nextAction(`Record the answer for gate ${gateId} in evidence or the external coordinator, then continue from repo truth.`, `${command} trace ${slug}`, `${command} evidence new ${slug}`);
   }
   if (input.run && (input.run.state === 'failed' || input.run.state === 'blocked')) {
     return nextAction(
       input.repairHypothesis
         ? `Retry run ${input.run.run_id} with the recorded repair hypothesis: ${input.repairHypothesis}`
         : `Inspect why run ${input.run.run_id} is ${input.run.state}, record feedback with a repair hypothesis, then retry.`,
-      `${command} trace ${input.plan?.slug ?? '<plan-slug>'}`,
-      `${command} run .osc/plans/active/${input.plan?.slug ?? '<plan-slug>'}.md --dry-run`,
+      `${command} trace ${slug}`,
+      `${command} run .osc/plans/active/${slug}.md --dry-run`,
     );
   }
   if (input.plan) {
     const unchecked = input.plan.acceptance_criteria.filter((item) => !item.checked);
     if (unchecked.length) {
-      return nextAction(unchecked[0].text, ...[
-        `${command} plan validate ${input.plan.slug} --strict`,
-        ...input.verificationSteps.slice(0, 2),
-      ].filter(Boolean));
+      return nextAction(unchecked[0].text, ...[`${command} plan validate ${slug} --strict`, ...input.verificationSteps.slice(0, 2)].filter(Boolean));
     }
-    if (input.evidencePath) {
-      return nextAction(
-        `All acceptance criteria are checked for ${input.plan.slug}: inspect and update existing evidence ${input.evidencePath} before verification and closure; existence is not verification or approval.`,
-        `${command} trace ${input.plan.slug}`,
-        `${command} verify`,
-        `${command} close ${input.plan.slug} --message "<what shipped>"`,
-      );
-    }
-    return nextAction(
-      `All acceptance criteria are checked for ${input.plan.slug}: record and fill evidence, verify it, and close the slice.`,
-      `${command} evidence new ${input.plan.slug}`,
-      `${command} verify`,
-      `${command} close ${input.plan.slug} --message "<what shipped>"`,
-    );
+    const action = input.evidencePath
+      ? `All acceptance criteria are checked for ${slug}: inspect and update existing evidence ${input.evidencePath} before verification and closure; existence is not verification or approval.`
+      : `All acceptance criteria are checked for ${slug}: record and fill evidence, verify it, and close the slice.`;
+    return nextAction(action, `${command} ${input.evidencePath ? 'trace' : 'evidence new'} ${slug}`, `${command} verify`, `${command} close ${slug} --message "<what shipped>"`);
   }
-  if (input.shiftHandover.present || input.observedChecks.some((item) => item.freshness === 'stale')) {
-    const staleChecks = input.observedChecks.filter((item) => item.freshness === 'stale');
-    if (staleChecks.length > 0) {
-      const stale = staleChecks[0];
-      const quoteArg = (value: string) => (/^[A-Za-z0-9_./:@=+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
-      const cwdHint = stale.cwd && stale.cwd !== '.' ? ` (in ${stale.cwd})` : '';
-      const cwdReplayable = !stale.cwd || stale.cwd === '.' || (!/[\r\n\0]/.test(stale.cwd) && !stale.cwd.includes('…') && !stale.cwd.includes('[local-path omitted]') && !stale.cwd.includes('[REDACTED]'));
-      const canReplay = Boolean(stale.replay_argv && stale.replay_argv.length > 0 && cwdReplayable);
-      const rerun = canReplay
-        ? (() => {
-          const checkCmd = `${command} check -- ${stale.replay_argv!.map(quoteArg).join(' ')}`;
-          const targetRel = stale.cwd || '.';
-          const cdRel = posix.relative(posix.resolve('/', input.callerRelCwd || '.'), posix.resolve('/', targetRel));
-          return cdRel && cdRel !== '.' ? `(cd ${quoteArg(cdRel)} && ${checkCmd})` : checkCmd;
-        })()
-        : `${command} check -- <test-command>`;
-      return nextAction(
-        `Re-run stale verification check (${stale.command}${cwdHint}: ${stale.stale_reason ?? 'code changed'}) before handing off.`,
-        rerun,
-        `${command} handover`,
-      );
-    }
+  if (input.shiftHandover.present || input.observedChecks.length > 0) {
+    const quoteArg = (value: string) => (/^[A-Za-z0-9_./:@=+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
+    const replayCheck = (check: EvaluatedCheckReceipt): string => {
+      const cwdReplayable = !check.cwd || check.cwd === '.' || (!/[\r\n\0]/.test(check.cwd) && !check.cwd.includes('…') && !check.cwd.includes('[local-path omitted]') && !check.cwd.includes('[REDACTED]'));
+      if (!check.replay_argv || !check.replay_argv.length || !cwdReplayable) return `${command} check -- <test-command>`;
+      const checkCmd = `${command} check -- ${check.replay_argv.map(quoteArg).join(' ')}`;
+      const cdRel = posix.relative(posix.resolve('/', input.callerRelCwd || '.'), posix.resolve('/', check.cwd || '.'));
+      return cdRel && cdRel !== '.' ? `(cd ${quoteArg(cdRel)} && ${checkCmd})` : checkCmd;
+    };
+    const isActiveFailure = (item: EvaluatedCheckReceipt) => item.status === 'fail' && ['unchanged', 'handover_only_changed'].includes(item.snapshot_status);
+    const attentionChecks = input.observedChecks.filter(
+      (item) => ['changed', 'head_moved', 'mutated_during_run'].includes(item.snapshot_status) || isActiveFailure(item),
+    );
+    const rerunCommands = [...new Set(attentionChecks.slice(0, 2).map(replayCheck))];
     if (input.shiftHandover.sections.next_step) {
       return nextAction(
         input.shiftHandover.sections.next_step,
-        `${command} check -- <test-command>`,
+        ...(rerunCommands.length ? rerunCommands : [`${command} check -- <test-command>`]),
         `${command} handover`,
       );
+    }
+    if (attentionChecks.length > 0) {
+      const first = attentionChecks[0];
+      const cwdHint = first.cwd && first.cwd !== '.' ? ` (in ${first.cwd})` : '';
+      const msg = isActiveFailure(first)
+        ? `Fix and re-run failed check (${first.command}${cwdHint}: exit ${first.exit_code}) before handing off.`
+        : `Re-run verification check (${first.command}${cwdHint}: ${first.stale_reason ?? 'Git-visible snapshot changed'}) if its inputs changed.`;
+      return nextAction(msg, ...rerunCommands, `${command} handover`);
     }
     if (input.shiftHandover.present) {
       return nextAction(
@@ -526,8 +494,7 @@ function renderAmbientSummary(record: AmbientTrustReport, includeSamples: boolea
 
 function renderAmbientCapture(summary: ResumeSummary, mode: 'full' | 'brief' | 'none'): string[] {
   const ambient = summary.ambient_capture;
-  if (mode === 'none' && ambient.status !== 'requested-unavailable') return [];
-  if (ambient.status === 'none') return [];
+  if ((mode === 'none' && ambient.status !== 'requested-unavailable') || ambient.status === 'none') return [];
   const lines = ['## Ambient capture', ''];
   if (ambient.status === 'requested-unavailable') {
     lines.push('Requested ambient session unavailable.');
@@ -541,15 +508,30 @@ function renderAmbientCapture(summary: ResumeSummary, mode: 'full' | 'brief' | '
   return lines;
 }
 
+function renderRecentList(heading: string, items: string[], path: string): string[] {
+  if (!items.length) return [];
+  const omitted = Math.max(0, items.length - 4);
+  const tail = items.slice(-4).map((entry) => `- ${entry}`);
+  if (omitted > 0) tail.push(`- (+${omitted} older in ${path})`);
+  return [heading, ...tail];
+}
+
+function formatSnapshotLabel(check: EvaluatedCheckReceipt): string {
+  if (check.snapshot_status === 'unchanged') return 'unchanged';
+  if (check.snapshot_status === 'handover_only_changed') return check.stale_reason ?? 'differs only at handover path';
+  if (check.snapshot_status === 'unknown') return 'unknown';
+  return `changed (${check.stale_reason ?? check.snapshot_status})`;
+}
+
 function renderShiftAndProof(summary: ResumeSummary): string[] {
   const lines: string[] = [];
   const shift = summary.shift_handover;
   if (shift?.present) {
     lines.push(`## Shift handover (${shift.path})`, '');
     if (shift.sections.state) lines.push(`State: ${shift.sections.state}`);
-    if (shift.sections.decisions.length) lines.push('Decisions:', ...shift.sections.decisions.slice(0, 4).map((d) => `- ${d}`));
-    if (shift.sections.dead_ends.length) lines.push('Dead ends:', ...shift.sections.dead_ends.slice(0, 4).map((d) => `- ${d}`));
-    if (shift.sections.verified.length) lines.push('Verified:', ...shift.sections.verified.slice(0, 4).map((v) => `- ${v}`));
+    lines.push(...renderRecentList('Decisions:', shift.sections.decisions, shift.path));
+    lines.push(...renderRecentList('Dead ends:', shift.sections.dead_ends, shift.path));
+    lines.push(...renderRecentList('Verified (recorded history; authorship unverified):', shift.sections.verified, shift.path));
     if (shift.sections.next_step) lines.push(`Next step: ${shift.sections.next_step}`);
     lines.push('');
   }
@@ -562,16 +544,18 @@ function renderShiftAndProof(summary: ResumeSummary): string[] {
       lines.push(`Git: branch=${git.branch ?? 'detached'} @ ${git.head_short ?? 'no-commits'} (${dirty})${git.diff_stat ? `; ${git.diff_stat}` : ''}`);
     }
     for (const check of checks.slice(0, 4)) {
-      const freshness = check.freshness === 'stale' ? `STALE (${check.stale_reason ?? 'changed'})` : check.freshness.toUpperCase();
-      const cwdPart = check.cwd && check.cwd !== '.' ? ` in ${check.cwd}` : '';
-      lines.push(`- [${check.status.toUpperCase()} | ${freshness}] \`${check.command}\`${cwdPart} (${check.duration_ms}ms @ ${check.head_short ?? 'local'})`);
+      const cwdPart = check.cwd && check.cwd !== '.' ? check.cwd : '.';
+      lines.push(`- Last local run: ${check.status.toUpperCase()} (\`${check.command}\`, cwd=${cwdPart}, ${check.recorded_at}) | Git-visible snapshot: ${formatSnapshotLabel(check)}`);
+    }
+    if (checks.length > 0) {
+      lines.push('Scope: before/after Git-visible hash excludes gitignored files and unwrapped runs, and cannot prove inputs stayed constant during execution.');
     }
     lines.push('');
   }
   return lines;
 }
 
-function renderPacket(summary: ResumeSummary, extras: { missionText: string; verificationSteps: string[]; acCap: number; includeLessons: boolean; ambientMode: 'full' | 'brief' | 'none' }): string {
+function renderPacket(summary: ResumeSummary, extras: { missionText: string; acCap: number; includeLessons: boolean; ambientMode: 'full' | 'brief' | 'none' }): string {
   const plan = summary.active_plan;
   const lines = ['# Resume Packet', '', `Status: ${summary.status}`, '', '## Mission', '',
     summary.mission.defined ? (extras.missionText || 'Mission is defined in MISSION.md.') : 'Mission is not defined yet.', '',
@@ -610,15 +594,41 @@ function finishPacket(lines: string[]): string {
   return [...lines, 'Boundary: read-only packet compiled from repo truth. It is not approval and grants no merge, publish, release, or spawn authority.', ''].join('\n');
 }
 
-function renderCompactPacket(summary: ResumeSummary, maxChars: number): string {
+function appendFittingCommands(commands: string[], extras: string[], render: () => string, maxChars: number): void {
+  if (!commands.length) return;
+  for (const command of extras) {
+    commands.push(command);
+    if (render().length > maxChars) { commands.pop(); break; }
+  }
+}
+
+function renderCompactPacket(summary: ResumeSummary, maxChars: number, missionSourcePath: string | null): string {
   const plan = summary.active_plan;
+  const shift = summary.shift_handover;
+  if (!plan && shift?.present) {
+    const readPaths = [shift.path, ...(missionSourcePath ? [missionSourcePath] : [])].join(', ');
+    const omissionNote = `Omitted under ${maxChars}-char budget: read ${readPaths}.`;
+    const header = ['# Resume Packet', '', `Shift: ${shift.path}${missionSourcePath ? ` | Context: ${missionSourcePath}` : ''}`, ''];
+    const commands = summary.next_commands.slice(0, 1);
+    let action = summary.next_bounded_action;
+    const render = () => finishPacket([...header, ...nextActionLines(action, commands), omissionNote, '']);
+    if (render().length > maxChars && commands.length && maxChars - finishPacket([...header, ...nextActionLines('…', commands), omissionNote, '']).length < 32) {
+      commands.pop();
+    }
+    if (render().length > maxChars) {
+      const avail = Math.max(0, maxChars - finishPacket([...header, ...nextActionLines('', commands), omissionNote, '']).length);
+      action = avail >= 8 ? `${summary.next_bounded_action.slice(0, avail - 1).trimEnd()}…` : 'See handover.';
+    }
+    appendFittingCommands(commands, summary.next_commands.slice(1, 3), render, maxChars);
+    const out = render();
+    return out.length <= maxChars ? out : `${out.slice(0, Math.max(1, maxChars - 1))}…`;
+  }
   const status = summary.status.replace(/^active plan .+; (\d+\/\d+) acceptance criteria complete$/, 'active plan; $1 complete');
   const lines = ['# Resume Packet', '', `Status: ${status}`, '',
     ...(plan ? [`## Active plan: ${plan.slug}`, ''] : ['## Active plan', '', 'None.', ''])];
   if (summary.latest_run) {
-    const run = summary.latest_run;
-    const state = redactPacketText(run.state.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '), 24, 'unknown');
-    lines.push(`Run: ${state}; ${run.pending_gates} pending gate(s).`, '');
+    const state = redactPacketText(summary.latest_run.state.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '), 24, 'unknown');
+    lines.push(`Run: ${state}; ${summary.latest_run.pending_gates} pending gate(s).`, '');
   }
   if (summary.ambient_capture.status === 'requested-unavailable') lines.push('Requested ambient session unavailable.', '');
   const placeholder = 'Action details omitted; see --json.';
@@ -629,38 +639,23 @@ function renderCompactPacket(summary: ResumeSummary, maxChars: number): string {
   if (render().length > maxChars) commands.pop();
   action = summary.next_bounded_action;
   if (render().length > maxChars) action = placeholder;
-  for (const command of commands.length ? summary.next_commands.slice(1, 4) : []) {
-    commands.push(command);
-    if (render().length > maxChars) {
-      commands.pop();
-      break;
-    }
-  }
+  appendFittingCommands(commands, summary.next_commands.slice(1, 4), render, maxChars);
   return render();
 }
 
 function compileHasRealScaffold(root: string): boolean {
-  try {
-    if (!lstatSync(join(root, '.osc')).isDirectory()) return false;
-    const hasPlans = existsSync(join(root, '.osc', 'plans')) && lstatSync(join(root, '.osc', 'plans')).isDirectory();
-    const hasClean = (existsSync(join(root, '.osc', 'context.md')) && lstatSync(join(root, '.osc', 'context.md')).isFile())
-      || (existsSync(join(root, '.osc', 'handover.md')) && lstatSync(join(root, '.osc', 'handover.md')).isFile());
-    return hasPlans || hasClean;
-  } catch {
-    return false;
-  }
+  if (!isRegularEntry(join(root, '.osc'), 'dir')) return false;
+  return isRegularEntry(join(root, '.osc', 'plans'), 'dir')
+    || isRegularEntry(join(root, '.osc', 'context.md'), 'file')
+    || isRegularEntry(join(root, '.osc', 'handover.md'), 'file');
 }
 
 function safeAcceptedLessons(root: string): ReturnType<typeof loadAcceptedImprovements> {
-  try {
-    const improvementsDir = join(root, '.osc', 'improvements');
-    if (existsSync(improvementsDir) && !lstatSync(improvementsDir).isDirectory()) return [];
-    const appliedDir = join(improvementsDir, 'applied');
-    if (existsSync(appliedDir) && !lstatSync(appliedDir).isDirectory()) return [];
-    return loadAcceptedImprovements({ repoRoot: root });
-  } catch {
-    return [];
-  }
+  const improvementsDir = join(root, '.osc', 'improvements');
+  if (existsSync(improvementsDir) && !isRegularEntry(improvementsDir, 'dir')) return [];
+  const appliedDir = join(improvementsDir, 'applied');
+  if (existsSync(appliedDir) && !isRegularEntry(appliedDir, 'dir')) return [];
+  try { return loadAcceptedImprovements({ repoRoot: root }); } catch { return []; }
 }
 
 export function compileResume(root = process.cwd(), options: ResumeOptions = {}): ResumeResult {
@@ -689,16 +684,7 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
 
   const run = latestHarnessRun(root, picked, !options.planSlug && (scaffold.plans.active?.length ?? 0) === 1);
   const repairHypothesis = latestRepairHypothesis(root, run);
-  const publicRun: ResumeLatestRun | null = run
-    ? {
-        run_id: run.run_id,
-        command: run.command,
-        state: run.state,
-        pending_gates: run.pending_gates,
-        pending_gate_ids: run.pending_gate_ids,
-        updated_at: run.updated_at,
-      }
-    : null;
+  const publicRun: ResumeLatestRun | null = run ? (({ raw_run_id: _raw, ...rest }) => rest)(run) : null;
   const lessonsList = scaffoldPresent ? safeAcceptedLessons(root) : [];
   const observedGit = observeGitState(root);
   const shiftHandover = scaffoldPresent
@@ -709,17 +695,12 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
   const amendments = listAmendments(root, picked).map((id) => redactPacketText(id, 180));
   const evidence = listEvidence(root);
   // Match raw plan identity before redacting the evidence path for display.
-  const planEvidence = evidence.filter((path) => {
-    const slug = path.match(/^\.osc\/releases\/\d{4}-\d{2}-\d{2}-(.+)\.md$/)?.[1];
-    return picked !== null && slug === picked.slug;
-  }).at(-1) ?? null;
-  const callerRelCwd = (() => {
-    if (!options.callerCwd) return '.';
-    const realRoot = (() => { try { return realpathSync(resolve(root)); } catch { return resolve(root); } })();
-    const realCaller = (() => { try { return realpathSync(resolve(options.callerCwd)); } catch { return resolve(options.callerCwd); } })();
-    const rel = relative(realRoot, realCaller).replace(/\\/g, '/');
-    return !rel || rel === '.' || rel.startsWith('..') || /^[A-Za-z]:/.test(rel) ? '.' : rel;
-  })();
+  const planEvidence = picked
+    ? evidence.filter((path) => path.match(/^\.osc\/releases\/\d{4}-\d{2}-\d{2}-(.+)\.md$/)?.[1] === picked.slug).at(-1) ?? null
+    : null;
+  const rawRelCaller = options.callerCwd ? relative(tryRealpath(root), tryRealpath(options.callerCwd)) : '.';
+  const relCaller = sep === '\\' ? rawRelCaller.replace(/\\/g, '/') : rawRelCaller;
+  const callerRelCwd = !relCaller || relCaller === '.' || relCaller.startsWith('..') || /^[A-Za-z]:/.test(relCaller) ? '.' : relCaller;
   const next = deriveNextAction({
     scaffoldPresent,
     missionDefined: scaffold.mission.defined,
@@ -761,11 +742,11 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
     },
   };
 
-  const missionText = scaffold.mission.defined ? missionDigest(root) : '';
-  let packet = renderPacket(summary, { missionText, verificationSteps, acCap: 8, includeLessons: true, ambientMode: 'full' });
-  if (packet.length > maxChars) packet = renderPacket(summary, { missionText, verificationSteps, acCap: 5, includeLessons: false, ambientMode: 'brief' });
-  if (packet.length > maxChars) packet = renderPacket(summary, { missionText, verificationSteps, acCap: 5, includeLessons: false, ambientMode: 'none' });
-  if (packet.length > maxChars) packet = renderCompactPacket(summary, maxChars);
+  const mission = scaffold.mission.defined ? missionDigest(root) : { text: '', sourcePath: null };
+  let packet = renderPacket(summary, { missionText: mission.text, acCap: 8, includeLessons: true, ambientMode: 'full' });
+  if (packet.length > maxChars) packet = renderPacket(summary, { missionText: mission.text, acCap: 5, includeLessons: false, ambientMode: 'brief' });
+  if (packet.length > maxChars) packet = renderPacket(summary, { missionText: mission.text, acCap: 5, includeLessons: false, ambientMode: 'none' });
+  if (packet.length > maxChars) packet = renderCompactPacket(summary, maxChars, mission.sourcePath);
 
   return { summary, packet };
 }

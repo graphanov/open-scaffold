@@ -165,17 +165,18 @@ export function listMcpTools(): McpToolDefinition[] {
     },
     {
       name: 'get_handoff',
-      description: 'Compile the handoff/resume packet from repo truth: project context, branch-aware shift handover, observed git and check receipts (with FRESH/STALE status), active plan if any, and the next action. Read-only; equivalent to `osc handoff`.',
+      description: 'Compile the bounded read-only handoff/resume packet from repo truth: project context, branch-aware shift handover, observed Git state and local check history, active plan if any, and next action. Pass include_history: false for compact wire output.',
       inputSchema: objectSchema({
         plan: { type: 'string' },
         ambient_session: { type: 'string' },
         max_chars: { type: 'integer', minimum: MIN_RESUME_MAX_CHARS, maximum: MAX_RESUME_MAX_CHARS },
+        include_history: { type: 'boolean' },
       }),
       outputSchema: objectSchema({ packet: { type: 'string' }, summary: { type: 'object' } }, ['packet', 'summary']),
     },
     {
       name: 'get_shift',
-      description: 'Read the branch-aware Gear 1 shift handover, live observed git state, and observed check receipts (including STALE warnings). Read-only.',
+      description: 'Read the branch-aware Gear 1 shift handover, live observed Git state, and local observed check receipts (omitting checkout-local checks on off-branch requests). Read-only.',
       inputSchema: objectSchema({ branch: { type: 'string' } }),
       outputSchema: objectSchema({
         shift: { type: 'object' },
@@ -271,12 +272,8 @@ export function callMcpTool(name: string, args: unknown, context: McpToolContext
       return listAmendments(context.root, requiredString(input, 'slug'));
     case 'get_handoff':
       return getHandoff(context.root, input);
-    case 'get_shift': {
-      const observedGit = observeGitState(context.root);
-      const shift = readShiftHandover(context.root, optionalString(input, 'branch'), observedGit);
-      const observedChecks = evaluateCheckReceipts(context.root, observedGit);
-      return { shift, observed_git: observedGit, observed_checks: observedChecks };
-    }
+    case 'get_shift':
+      return getShift(context.root, optionalString(input, 'branch') ?? null);
     case 'analyze_loop':
       return analyzeLoop(context.root, input);
     case 'gate_loop':
@@ -321,21 +318,20 @@ function optionalString(args: JsonRecord, key: string): string | undefined {
   return value.trim();
 }
 
+function validateEnum<T extends string>(value: string, allowed: readonly T[], label: string): T {
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new McpJsonRpcError(-32602, `Invalid ${label}: ${value}. Expected one of: ${allowed.join(', ')}`);
+  }
+  return value as T;
+}
+
 function optionalStage(args: JsonRecord, key: string): PlanStage | undefined {
   const value = optionalString(args, key);
-  if (!value) return undefined;
-  if (!(PLAN_STAGES as readonly string[]).includes(value)) {
-    throw new McpJsonRpcError(-32602, `Invalid stage: ${value}. Expected one of: ${PLAN_STAGES.join(', ')}`);
-  }
-  return value as PlanStage;
+  return value ? validateEnum(value, PLAN_STAGES, 'stage') : undefined;
 }
 
 function requiredCreationStage(args: JsonRecord, key: string): PlanCreationStage {
-  const value = requiredString(args, key);
-  if (!(PLAN_CREATION_STAGES as readonly string[]).includes(value)) {
-    throw new McpJsonRpcError(-32602, `Invalid stage: ${value}. Expected one of: ${PLAN_CREATION_STAGES.join(', ')}`);
-  }
-  return value as PlanCreationStage;
+  return validateEnum(requiredString(args, key), PLAN_CREATION_STAGES, 'stage');
 }
 
 function safeSlug(slug: string): string {
@@ -351,31 +347,27 @@ function listPlans(root: string, stage?: PlanStage): Array<{ slug: string; stage
   const stages = stage ? [stage] : PLAN_STAGES;
   return stages.flatMap((currentStage) =>
     state.plans[currentStage]
-      .filter((plan) => !isAmendmentSlug(plan.slug) && isRegularMcpFile(join(root, plan.path), root))
+      .filter((plan) => !/-amendment-\d+$/.test(plan.slug) && isContainedEntry(join(root, plan.path), root, 'file'))
       .map((plan) => ({ slug: plan.slug, stage: currentStage, path: plan.path })),
   );
-}
-
-function isAmendmentSlug(slug: string): boolean {
-  return /-amendment-\d+$/.test(slug);
 }
 
 function findPlan(root: string, slug: string): PlanLocation {
   const normalized = safeSlug(slug);
   for (const stage of PLAN_STAGES) {
     const absolutePath = join(root, '.osc', 'plans', stage, `${normalized}.md`);
-    if (existsSync(absolutePath) && isRegularMcpFile(absolutePath, root)) {
+    if (existsSync(absolutePath) && isContainedEntry(absolutePath, root, 'file')) {
       return { slug: normalized, stage, absolutePath, relativePath: relative(root, absolutePath) };
     }
   }
   throw new McpJsonRpcError(-32004, `Plan not found: ${normalized}`);
 }
 
-function isRegularMcpFile(path: string, root: string): boolean {
+function isContainedEntry(target: string, root: string, kind: 'file' | 'dir'): boolean {
   try {
-    if (!lstatSync(path).isFile()) return false;
-    const relativeToRoot = relative(realpathSync(root), realpathSync(path));
-    return isSafeEvidenceRelativePath(relativeToRoot);
+    const st = lstatSync(target);
+    if (kind === 'file' ? !st.isFile() : !st.isDirectory()) return false;
+    return isSafeEvidenceRelativePath(relative(realpathSync(root), realpathSync(target)));
   } catch {
     return false;
   }
@@ -401,33 +393,22 @@ function getPlan(root: string, slug: string): Record<string, unknown> {
 }
 
 function bulletItems(text: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => /^[-*]\s+/.test(line))
-    .map((line) => line.replace(/^[-*]\s+/, '').trim())
-    .filter(Boolean);
+  return text.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^[-*]\s+/.test(line)).map((line) => line.replace(/^[-*]\s+/, '').trim()).filter(Boolean);
 }
 
 export function readMissionSummary(root: string): Record<string, unknown> {
   const missionPath = join(root, 'MISSION.md');
-  if (!existsSync(missionPath) || !isRegularMcpFile(missionPath, root)) return { defined: false, reason: 'MISSION.md not found or not a regular file under repository', goals: [], non_goals: [], changelog: [] };
+  if (!existsSync(missionPath) || !isContainedEntry(missionPath, root, 'file')) return { defined: false, reason: 'MISSION.md not found or not a regular file under repository', goals: [], non_goals: [], changelog: [] };
   const raw = readFileSync(missionPath, 'utf8');
   const defined = !raw.includes('mission:unset') && !raw.includes('TODO: define mission');
   const sections = splitSections(raw);
-  const changelog = (sections.get('Changelog') ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('- '))
-    .map((line) => line.replace(/^-\s+/, ''))
-    .slice(0, 10);
   return {
     defined,
     reason: defined ? undefined : 'mission unset marker present',
     path: 'MISSION.md',
     goals: bulletItems(sections.get('Goals') ?? ''),
     non_goals: bulletItems(sections.get('Non-Goals') ?? ''),
-    changelog,
+    changelog: bulletItems(sections.get('Changelog') ?? '').slice(0, 10),
   };
 }
 
@@ -437,50 +418,26 @@ function evidenceSlug(file: string): string {
 
 function listEvidence(root: string, slug?: string): Array<{ slug: string; file: string; path: string }> {
   const dir = join(root, '.osc', 'releases');
-  if (!existsSync(dir) || !isRegularEvidenceDirectory(dir, root)) return [];
+  if (!existsSync(dir) || !isContainedEntry(dir, root, 'dir')) return [];
   const normalizedSlug = slug ? safeSlug(slug) : undefined;
   return readdirSync(dir)
-    .filter((file) => file.endsWith('.md') && file !== 'README.md')
-    .filter((file) => isRegularEvidenceFile(dir, file))
+    .filter((file) => file.endsWith('.md') && file !== 'README.md' && isContainedEntry(join(dir, file), dir, 'file'))
     .sort()
     .filter((file) => !normalizedSlug || evidenceSlug(file) === normalizedSlug)
     .map((file) => ({ slug: evidenceSlug(file), file, path: relative(root, join(dir, file)) }));
 }
 
-function isRegularEvidenceFile(dir: string, file: string): boolean {
-  try {
-    return lstatSync(join(dir, file)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isRegularEvidenceDirectory(dir: string, root: string): boolean {
-  try {
-    if (!lstatSync(dir).isDirectory()) return false;
-    const relativeToRoot = relative(realpathSync(root), realpathSync(dir));
-    return isSafeEvidenceRelativePath(relativeToRoot);
-  } catch {
-    return false;
-  }
-}
-
 function safeEvidencePath(root: string, value: string): string {
   const releasesDir = resolve(root, '.osc', 'releases');
   if (!existsSync(releasesDir)) throw new McpJsonRpcError(-32004, '.osc/releases not found');
-  if (!isRegularEvidenceDirectory(releasesDir, root)) throw new McpJsonRpcError(-32602, '.osc/releases must be a regular directory under the repository');
-  const canonicalReleasesDir = realpathSync(releasesDir);
+  if (!isContainedEntry(releasesDir, root, 'dir')) throw new McpJsonRpcError(-32602, '.osc/releases must be a regular directory under the repository');
   const candidate = value.includes('/') || value.includes(sep) ? resolve(root, value) : resolve(releasesDir, value);
-  const relativeToReleases = relative(releasesDir, candidate);
-  if (!isSafeEvidenceRelativePath(relativeToReleases)) {
+  if (!isSafeEvidenceRelativePath(relative(releasesDir, candidate))) {
     throw new McpJsonRpcError(-32602, `Evidence path must stay under .osc/releases: ${value}`);
   }
   if (!existsSync(candidate)) throw new McpJsonRpcError(-32004, `Evidence not found: ${value}`);
-  const candidateStat = lstatSync(candidate);
-  if (!candidateStat.isFile()) throw new McpJsonRpcError(-32602, `Evidence path must be a regular file under .osc/releases: ${value}`);
-  const canonicalCandidate = realpathSync(candidate);
-  const realRelativeToReleases = relative(canonicalReleasesDir, canonicalCandidate);
-  if (!isSafeEvidenceRelativePath(realRelativeToReleases)) {
+  if (!lstatSync(candidate).isFile()) throw new McpJsonRpcError(-32602, `Evidence path must be a regular file under .osc/releases: ${value}`);
+  if (!isSafeEvidenceRelativePath(relative(realpathSync(releasesDir), realpathSync(candidate)))) {
     throw new McpJsonRpcError(-32602, `Evidence path must stay under .osc/releases: ${value}`);
   }
   return candidate;
@@ -501,8 +458,7 @@ function getEvidence(root: string, pathArg?: string, slug?: string): Record<stri
   let evidencePath: string | null = null;
   if (pathArg) evidencePath = safeEvidencePath(root, pathArg);
   else if (slug) {
-    const matches = listEvidence(root, slug);
-    const latest = matches.at(-1);
+    const latest = listEvidence(root, slug).at(-1);
     if (!latest) throw new McpJsonRpcError(-32004, `Evidence not found: ${slug}`);
     evidencePath = safeEvidencePath(root, latest.path);
   }
@@ -520,45 +476,38 @@ function getStatus(root: string): Record<string, unknown> {
   const state = inspectScaffold(root);
   const planCounts = Object.fromEntries(PLAN_STAGES.map((stage) => [stage, listPlans(root, stage).length]));
   const validation = validateScaffold(root);
-  const verify = {
-    available: true,
-    ok: validation.ok,
-    failure_count: validation.failures.length,
-    warning_count: validation.warnings.length,
-    failures: validation.failures,
-    warnings: validation.warnings,
-    note: 'Equivalent to osc verify validation; no runtime or subprocess is launched.',
-  };
   return {
     namespace: state.namespace,
     root: state.root,
     mission: state.mission,
     plan_counts: planCounts,
-    verify,
+    verify: {
+      available: true,
+      ok: validation.ok,
+      failure_count: validation.failures.length,
+      warning_count: validation.warnings.length,
+      failures: validation.failures,
+      warnings: validation.warnings,
+      note: 'Equivalent to osc verify validation; no runtime or subprocess is launched.',
+    },
   };
 }
 
 function snippetFor(text: string, query: string): string {
   const compact = text.replace(/\s+/g, ' ').trim();
   const index = compact.toLowerCase().indexOf(query.toLowerCase());
-  if (index < 0) return compact.slice(0, 180);
-  const start = Math.max(0, index - 60);
-  const end = Math.min(compact.length, index + query.length + 120);
-  return compact.slice(start, end);
+  return index < 0 ? compact.slice(0, 180) : compact.slice(Math.max(0, index - 60), Math.min(compact.length, index + query.length + 120));
 }
 
 function searchPlans(root: string, query: string, stage?: PlanStage): Record<string, unknown> {
   const needle = query.trim().toLowerCase();
   if (!needle) throw new McpJsonRpcError(-32602, 'query must not be empty');
-  const results = listPlans(root, stage)
-    .map((plan) => {
-      const location = findPlan(root, plan.slug);
-      const raw = readFileSync(location.absolutePath, 'utf8');
-      if (!raw.toLowerCase().includes(needle)) return null;
-      const parsed = parsePlanFile(location.absolutePath);
-      return { slug: plan.slug, stage: plan.stage, path: plan.path, goal: parsed.goal, snippet: snippetFor(raw, query) };
-    })
-    .filter((entry): entry is { slug: string; stage: PlanStage; path: string; goal: string; snippet: string } => entry !== null);
+  const results = listPlans(root, stage).flatMap((plan) => {
+    const location = findPlan(root, plan.slug);
+    const raw = readFileSync(location.absolutePath, 'utf8');
+    if (!raw.toLowerCase().includes(needle)) return [];
+    return [{ slug: plan.slug, stage: plan.stage, path: plan.path, goal: parsePlanFile(location.absolutePath).goal, snippet: snippetFor(raw, query) }];
+  });
   return { query, results };
 }
 
@@ -600,33 +549,69 @@ function optionalStringArray(args: JsonRecord, key: string): string[] | undefine
   return (value as string[]).map((entry) => entry.trim()).filter(Boolean);
 }
 
-function optionalJudgeAction(args: JsonRecord, key: string): EvolutionJudgeAction | undefined {
-  const value = optionalString(args, key);
-  if (value === undefined) return undefined;
-  if (!(EVOLUTION_JUDGE_ACTIONS as readonly string[]).includes(value)) {
-    throw new McpJsonRpcError(-32602, `Invalid ${key}: ${value}. Expected one of: ${EVOLUTION_JUDGE_ACTIONS.join(', ')}`);
-  }
-  return value as EvolutionJudgeAction;
-}
-
-function isRegularLoopDirectory(dir: string, root: string): boolean {
-  try {
-    if (!lstatSync(dir).isDirectory()) return false;
-    return isSafeEvidenceRelativePath(relative(realpathSync(root), realpathSync(dir)));
-  } catch {
-    return false;
-  }
-}
-
 function safeLoopDir(root: string, value: string): string {
   const candidate = resolve(root, value);
   if (!isSafeEvidenceRelativePath(relative(root, candidate))) {
     throw new McpJsonRpcError(-32602, `loop_dir must stay under the repository root: ${value}`);
   }
-  if (!existsSync(candidate) || !isRegularLoopDirectory(candidate, root)) {
+  if (!existsSync(candidate) || !isContainedEntry(candidate, root, 'dir')) {
     throw new McpJsonRpcError(-32004, `Evolution loop directory not found: ${value}`);
   }
   return candidate;
+}
+
+function optionalBoolean(args: JsonRecord, key: string): boolean | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') throw new McpJsonRpcError(-32602, `Argument ${key} must be a boolean`);
+  return value;
+}
+
+function getShift(root: string, requestedBranch: string | null): Record<string, unknown> {
+  const observedGit = observeGitState(root);
+  const shift = readShiftHandover(root, requestedBranch ?? undefined, observedGit);
+  let checksScope: 'checked_out_branch' | 'detached_head' | 'unavailable_off_branch' | 'no_git' = 'checked_out_branch';
+  let checksNote: string | null = null;
+  let observedChecks: ReturnType<typeof evaluateCheckReceipts> = [];
+  if (observedGit.identity_ok === false) {
+    [checksScope, checksNote] = ['unavailable_off_branch', 'Git checkout identity could not be verified; checkout-local check receipts are omitted.'];
+  } else if (!observedGit.is_git_repo) {
+    [checksScope, checksNote] = ['no_git', 'Directory is not a Git repository; checkout-local check receipts are unavailable.'];
+  } else if (requestedBranch !== null && (observedGit.branch === null || requestedBranch !== observedGit.branch)) {
+    [checksScope, checksNote] = ['unavailable_off_branch', `Requested branch "${requestedBranch}" differs from checked-out ${observedGit.branch ? `branch "${observedGit.branch}"` : 'detached HEAD'}; checkout-local check receipts are omitted.`];
+  } else {
+    if (requestedBranch === null && observedGit.branch === null) {
+      [checksScope, checksNote] = ['detached_head', 'Checkout is on detached HEAD; only detached-HEAD check receipts are included.'];
+    }
+    observedChecks = evaluateCheckReceipts(root, observedGit);
+  }
+  return {
+    shift: {
+      ...shift,
+      requested_branch: requestedBranch,
+      observed_branch: observedGit.is_git_repo ? observedGit.branch : null,
+      note_source: shift.note_source ?? 'none',
+      checks_scope: checksScope,
+      checks_note: checksNote,
+    },
+    observed_git: observedGit,
+    observed_checks: observedChecks,
+  };
+}
+
+function compactRpcBytes(payload: Record<string, unknown>): number {
+  const rpc = { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload } };
+  return Buffer.byteLength(JSON.stringify(rpc), 'utf8');
+}
+
+function capText(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  for (const ch of text) {
+    if (Buffer.byteLength(`${out}${ch}…`, 'utf8') > maxBytes) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
 }
 
 function getHandoff(root: string, input: JsonRecord): Record<string, unknown> {
@@ -634,9 +619,115 @@ function getHandoff(root: string, input: JsonRecord): Record<string, unknown> {
   if (maxChars !== undefined && (maxChars < MIN_RESUME_MAX_CHARS || maxChars > MAX_RESUME_MAX_CHARS)) {
     throw new McpJsonRpcError(-32602, `max_chars must be an integer between ${MIN_RESUME_MAX_CHARS} and ${MAX_RESUME_MAX_CHARS}`);
   }
+  const includeHistory = optionalBoolean(input, 'include_history');
   try {
-    const result = compileResume(root, { planSlug: optionalString(input, 'plan'), ambientSession: optionalString(input, 'ambient_session'), maxChars });
-    return { packet: result.packet, summary: result.summary };
+    const effectiveMaxChars = includeHistory === false ? Math.min(maxChars ?? MIN_RESUME_MAX_CHARS, 1200) : maxChars;
+    const result = compileResume(root, { planSlug: optionalString(input, 'plan'), ambientSession: optionalString(input, 'ambient_session'), maxChars: effectiveMaxChars });
+    if (includeHistory !== false) return { packet: result.packet, summary: result.summary };
+    const doneSorted = [...result.summary.work_done.done_slices].sort();
+    const evSorted = [...result.summary.work_done.evidence].sort();
+    const setWorkDone = (cap: number) => ({
+      done_slices: cap > 0 ? doneSorted.slice(-cap) : [],
+      evidence: cap > 0 ? evSorted.slice(-cap) : [],
+      done_slices_total: doneSorted.length,
+      evidence_total: evSorted.length,
+      history_truncated: doneSorted.length > cap || evSorted.length > cap,
+    });
+    const compactChecks = result.summary.observed_checks?.map((c) => ({
+      command: c.command, cwd: c.cwd, status: c.status, exit_code: c.exit_code, duration_ms: c.duration_ms,
+      recorded_at: c.recorded_at, branch: c.branch, head_short: c.head_short,
+      freshness: c.freshness, snapshot_status: c.snapshot_status, stale_reason: c.stale_reason,
+    }));
+    const compactGit = result.summary.observed_git && {
+      is_git_repo: result.summary.observed_git.is_git_repo, branch: result.summary.observed_git.branch,
+      head_short: result.summary.observed_git.head_short, dirty_count: result.summary.observed_git.dirty_count,
+      dirty_files: result.summary.observed_git.dirty_files.slice(0, 5), diff_stat: result.summary.observed_git.diff_stat,
+    };
+    const compactSummary: Record<string, unknown> = {
+      ...result.summary,
+      work_done: setWorkDone(5),
+      ...(compactGit ? { observed_git: compactGit } : {}),
+      ...(compactChecks ? { observed_checks: compactChecks } : {}),
+    };
+    let packet = result.packet;
+    const WIRE_LIMIT = 5700;
+    const payload = () => ({ packet, summary: compactSummary });
+    const fitPacket = () => {
+      const suffix = '… [Compact cap; use get_plan/get_shift or include_history:true]';
+      const emptyBytes = compactRpcBytes({ packet: suffix, summary: compactSummary });
+      const avail = Math.max(0, Math.floor((WIRE_LIMIT - emptyBytes) / 2) - 8);
+      packet = avail > 0 ? `${packet.slice(0, avail).trimEnd()}${suffix}` : suffix;
+      while (compactRpcBytes(payload()) > WIRE_LIMIT && packet.length > 24) {
+        packet = `${packet.slice(0, Math.max(12, packet.length - 40)).trimEnd()}…`;
+      }
+    };
+    const trimLevels = [
+      { listCap: 3, checkCap: Infinity, shiftList: Infinity, shiftItem: 220, shiftProse: 320, workCap: 5, ambientCap: 2, dirtyCap: 5, actionChars: 160, cmdCap: 2, trimPacket: false, minimal: false },
+      { listCap: 3, checkCap: 2, shiftList: 2, shiftItem: 100, shiftProse: 120, workCap: 5, ambientCap: 1, dirtyCap: 3, actionChars: 160, cmdCap: 2, trimPacket: false, minimal: false },
+      { listCap: 3, checkCap: 1, shiftList: 1, shiftItem: 70, shiftProse: 90, workCap: 3, ambientCap: 0, dirtyCap: 2, actionChars: 160, cmdCap: 2, trimPacket: false, minimal: false },
+      { listCap: 0, checkCap: 1, shiftList: 0, shiftItem: 0, shiftProse: 70, workCap: 1, ambientCap: 0, dirtyCap: 1, actionChars: 100, cmdCap: 1, trimPacket: true, minimal: false },
+      { listCap: 0, checkCap: 0, shiftList: 0, shiftItem: 0, shiftProse: 0, workCap: 0, ambientCap: 0, dirtyCap: 0, actionChars: 80, cmdCap: 0, trimPacket: true, minimal: true },
+    ];
+    let planTrimmed = false;
+    for (const lvl of trimLevels) {
+      if (compactRpcBytes(payload()) <= WIRE_LIMIT) break;
+      if (result.summary.active_plan && (!planTrimmed || lvl.minimal)) {
+        const ap = result.summary.active_plan;
+        const open = ap.acceptance_criteria.filter((c) => !c.checked);
+        compactSummary.active_plan = lvl.minimal
+          ? { slug: ap.slug, stage: ap.stage, status: ap.status }
+          : {
+            slug: ap.slug, stage: ap.stage, status: ap.status, goal: capText(ap.goal, 160),
+            acceptance_criteria: open.slice(0, 2).map((c) => ({ checked: c.checked, text: capText(c.text, 120) })),
+            criteria_total: ap.acceptance_criteria.length, criteria_complete: ap.acceptance_criteria.length - open.length, criteria_truncated: ap.acceptance_criteria.length > 2,
+          };
+        planTrimmed = true;
+      }
+      if (result.summary.shift_handover && Number.isFinite(lvl.shiftList)) {
+        const s = result.summary.shift_handover.sections;
+        const clip = (items: string[]) => (lvl.shiftList > 0 ? items.slice(-lvl.shiftList).map((x) => capText(x, lvl.shiftItem)) : []);
+        compactSummary.shift_handover = {
+          ...result.summary.shift_handover,
+          ...(lvl.minimal && result.summary.shift_handover.branch ? { branch: capText(result.summary.shift_handover.branch, 96) } : {}),
+          sections: {
+            state: lvl.shiftProse > 0 ? capText(s.state, lvl.shiftProse) : '',
+            decisions: clip(s.decisions),
+            dead_ends: clip(s.dead_ends),
+            verified: clip(s.verified),
+            next_step: lvl.shiftProse > 0 ? capText(s.next_step, lvl.shiftProse) : '',
+          },
+        };
+      }
+      if (compactGit) {
+        compactSummary.observed_git = {
+          ...compactGit,
+          ...(lvl.minimal && compactGit.branch ? { branch: capText(compactGit.branch, 96) } : {}),
+          dirty_files: lvl.dirtyCap > 0 ? compactGit.dirty_files.slice(0, lvl.dirtyCap).map((f) => capText(f, 80)) : [],
+          diff_stat: lvl.dirtyCap > 0 && compactGit.diff_stat ? capText(compactGit.diff_stat, 80) : null,
+        };
+      }
+      if (compactChecks && Number.isFinite(lvl.checkCap)) compactSummary.observed_checks = compactChecks.slice(0, lvl.checkCap);
+      compactSummary.work_done = setWorkDone(lvl.workCap);
+      compactSummary.ambient_capture = { ...result.summary.ambient_capture, records: result.summary.ambient_capture.records.slice(0, lvl.ambientCap), ...(lvl.minimal ? { warnings: [] } : {}) };
+      compactSummary.other_active_plans = result.summary.other_active_plans.slice(0, lvl.listCap);
+      compactSummary.lessons = { ...result.summary.lessons, slugs: result.summary.lessons.slugs.slice(0, lvl.listCap) };
+      compactSummary.amendments = { ...result.summary.amendments, ids: result.summary.amendments.ids.slice(0, lvl.listCap) };
+      compactSummary.next_bounded_action = capText(result.summary.next_bounded_action, lvl.actionChars);
+      compactSummary.next_commands = result.summary.next_commands.slice(0, lvl.cmdCap);
+      if (lvl.minimal) {
+        compactSummary.status = capText(result.summary.status, 100);
+        compactSummary.latest_run = null;
+        compactSummary.repair_hypothesis = null;
+      }
+      compactSummary.summary_truncated = true;
+      if (lvl.trimPacket && compactRpcBytes(payload()) > WIRE_LIMIT) fitPacket();
+    }
+    if (compactRpcBytes(payload()) > WIRE_LIMIT) {
+      delete compactSummary.observed_git;
+      if (result.summary.shift_handover) compactSummary.shift_handover = { ...result.summary.shift_handover, branch: null, sections: { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' } };
+      fitPacket();
+    }
+    return payload();
   } catch (error) {
     throw asMcpError(error, 'handoff packet compilation failed');
   }
@@ -653,7 +744,8 @@ function analyzeLoop(root: string, input: JsonRecord): EvolutionAnalysisResult {
 }
 
 function gateLoop(root: string, input: JsonRecord): unknown {
-  const judgeAction = optionalJudgeAction(input, 'judge_action');
+  const rawAction = optionalString(input, 'judge_action');
+  const judgeAction = rawAction ? validateEnum(rawAction, EVOLUTION_JUDGE_ACTIONS, 'judge_action') : undefined;
   const impossibleAcs = optionalStringArray(input, 'judge_impossible_acs');
   const rationale = optionalString(input, 'judge_rationale');
   if (!judgeAction && (impossibleAcs !== undefined || rationale !== undefined)) {

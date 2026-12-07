@@ -1,6 +1,8 @@
-# Codex Token-Efficient Resume Fixture
+# Codex Token-Efficient Resume Fixture (Archived — Retired as Marketing Claim in `v0.37.0`)
 
-Bounded fixture: one paused-work cold-resume decision, three read-only
+> **Retirement disclosure (`v0.37.0`):** This synthetic fixture is **retired as a public token-efficiency claim**. Its generator (`generate-fixture.mjs`) inserts 1,400 synthetic filler events, embeds the expected answer structure in prompt instructions, and bypasses `compileResume`. The committed receipts and `osc prove compare` reproduction are preserved untouched for historical auditability only.
+
+Bounded historical fixture: one paused-work cold-resume decision, three read-only
 `codex exec`/`gpt-5.5` replicates per arm.
 
 Run the committed comparison:

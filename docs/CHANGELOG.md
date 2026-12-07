@@ -4,6 +4,19 @@ This is a curated human-readable changelog. It compresses the detailed `MISSION.
 
 For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
 
+## v0.37.0 — Non-breaking hardening, dual-fingerprint checks, and legacy freeze manifest
+
+Status: prepared release candidate on branch `feat/0370-non-breaking-hardening` (plan 216); observed published release remains `0.36.0` until owner merge, npm publish, and GitHub Release gates run.
+
+Highlights:
+
+- **Dual-fingerprint `osc check` & honest routing (`src/shift.ts`, `src/resume.ts`):** preserves exact `v0.36.0` `working_tree_fingerprint` compatibility while computing a single-pass in-memory `non_handover_fingerprint` (`fingerprint_scope_version: 2`, `8,000 ms` / `32 MiB` aggregate budget, SHA-1 & SHA-256 `HEAD^{commit}`, `git show-ref --exists` unborn/orphan detection, strict nullable branch matching, and failed-read mid-run guards); `osc handoff` now reports `Last local run: PASS|FAIL` + `Git-visible snapshot` honestly and keeps Gear 1 `Next Step` primary without auto-rerunning on handover-only edits.
+- **Lossless `osc handoff` context & 600-char compact budget (`src/resume.ts`):** preserves `.osc/context.md` `## Constraints` by section, keeps legacy `MISSION.md` precedence and no-shift golden hashes intact, renders the last 4 decisions and dead ends with `(+N older in <path>)` omission counts, and reserves readable `Next Step` + file paths at `max_chars: 600`.
+- **Non-destructive span-patching `osc handover` / `osc note` (`src/shift.ts`):** patches only requested standard sections using exact reader heading-spelling precedence and last-occurrence selection, preserves custom headings, comments, fences, CRLF, and untouched sections byte-for-byte, stops auto-copying local check receipts into `## Verified`, and labels existing `## Verified` prose as recorded history with unverified authorship.
+- **Opt-in compact MCP `get_handoff` & schema-safe off-branch `get_shift` (`src/mcp-tools.ts`, `src/mcp-server.ts`):** keeps default/`include_history: true` responses 100% unchanged while adding `include_history: false` (`≤ 6,000` UTF-8 bytes JSON-RPC body on `2b0f8e5`-scale repos with `history_truncated` and totals); preserves `get_shift`'s closed 3-key `v0.36.0` top-level `outputSchema`, places branch/note/check provenance inside `shift`, and returns `observed_checks: []` on off-branch requests.
+- **Unified offline-safe `SKILL.md`:** aligns bundled `SKILL.md` with clean-init `AGENTS.md`, keeps `name: oscd`, removes `github.com` URLs, and pins `0.37.0`.
+- **Honest positioning & pinned legacy freeze manifest:** retires the synthetic `4.330033x` token-efficiency claim across `README.md`, `docs/FAQ.md`, `docs/PROOF_HARNESS.md`, and `examples/proof/codex-token-efficient-resume/README.md` (preserving original receipts for audit), and publishes the pinned 24-file (`9,221` gross LOC) freeze manifest and stage-aware caller replacement map in `docs/STABILITY.md` ahead of `v0.40.0`.
+
 ## v0.36.0 — Clean `.osc/` Two-Gear shift handover and observed proof
 
 Status: published to [npm as `open-scaffold@0.36.0`](https://www.npmjs.com/package/open-scaffold/v/0.36.0), with `latest` pointing to `0.36.0`, and [GitHub Release `v0.36.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.36.0) from merged commit `3eb9e3fd5aadf4330f43be696811052f585c8971` (PR #334; [trusted publishing run 47720635971](https://github.com/graphanov/open-scaffold/actions/runs/47720635971), transparency log `4285126405`).

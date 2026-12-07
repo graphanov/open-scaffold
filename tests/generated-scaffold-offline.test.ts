@@ -154,12 +154,14 @@ describe('generated scaffold is offline-clean (#324)', () => {
     }
   });
 
-  it.each(['agents', 'claude', 'none'] as const)('clean 0.36.0 init (%s) emits offline-clean files with no unpinned npx or github.com', (instructions) => {
+  it.each(['agents', 'claude', 'none'] as const)('clean 0.37.0 init (%s) emits offline-clean files with --skill repo and --skill user', (instructions) => {
     const target = mkdtempSync(join(tmpdir(), `osc-clean-offline-${instructions}-`));
+    const userSkillDir = mkdtempSync(join(tmpdir(), `osc-clean-offline-skill-${instructions}-`));
     try {
-      initializeCleanScaffold({ target, instructions, skill: 'none' });
-      const files = walk(target);
-      expect(files.length).toBeGreaterThanOrEqual(3);
+      initializeCleanScaffold({ target, instructions, skill: 'repo' });
+      initializeCleanScaffold({ target, instructions: 'none', skill: 'user', skillDir: userSkillDir });
+      const files = [...walk(target), ...walk(userSkillDir)];
+      expect(files.length).toBeGreaterThanOrEqual(5);
       for (const file of files) {
         const content = readFileSync(file, 'utf8');
         const where = `clean(${instructions}):${relative(target, file)}`;
@@ -167,8 +169,14 @@ describe('generated scaffold is offline-clean (#324)', () => {
         expect(content, where).not.toMatch(/github\.com/i);
         expect(unexpectedUrlAuthorities(content), where).toEqual([]);
       }
+      const repoSkill = readFileSync(join(target, '.agents/skills/open-scaffold/SKILL.md'), 'utf8');
+      expect(repoSkill).toContain('name: oscd');
+      expect(repoSkill).toContain(`open-scaffold@${packageVersion()}`);
+      expect(repoSkill).not.toContain('osc review');
+      expect(repoSkill).not.toContain('osc gate');
     } finally {
       rmSync(target, { recursive: true, force: true });
+      rmSync(userSkillDir, { recursive: true, force: true });
     }
   });
 });

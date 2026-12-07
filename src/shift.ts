@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { redactLocalText, redactPacketText } from './handoff.js';
 import { assertScaffoldWriteDestination } from './init.js';
 import { assertNoSymlinkComponents, isInside } from './path-safety.js';
 import { redactSecrets } from './redaction.js';
-import { parseMarkdownSections } from './scaffold.js';
 
 export const SHIFT_HANDOVER_SCHEMA = 'open-scaffold.shift-handover.v1';
 export const CHECK_RECEIPT_SCHEMA = 'open-scaffold.check-receipt.v1';
+export const FINGERPRINT_SCOPE_VERSION = 2;
 
 const DEFAULT_BRANCHES = new Set(['main', 'master']);
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
@@ -18,6 +18,19 @@ const MAX_CHECK_TAIL_LINES = 12;
 const MAX_UNTRACKED_HASH_BYTES = 16 * 1024 * 1024;
 const MAX_REPLAY_ARGV_CHARS = 1024;
 const MAX_SUBMODULE_DEPTH = 4;
+const OBSERVE_DEADLINE_MS = 8_000;
+const OBSERVE_MAX_BYTES = 32 * 1024 * 1024;
+const GIT_OID_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export type ShiftNoteSource = 'branch_file' | 'default_direct' | 'default_fallback' | 'none';
+export type SnapshotStatus =
+  | 'unchanged'
+  | 'handover_only_changed'
+  | 'changed'
+  | 'head_moved'
+  | 'mutated_during_run'
+  | 'branch_mismatch'
+  | 'unknown';
 
 export interface ObservedGitState {
   is_git_repo: boolean;
@@ -30,6 +43,10 @@ export interface ObservedGitState {
   dirty_files: string[];
   diff_stat: string | null;
   working_tree_fingerprint: string | null;
+  handover_scope_path?: string | null;
+  non_handover_fingerprint?: string | null;
+  identity_ok?: boolean;
+  observation_ok?: boolean;
 }
 
 export interface ParsedShiftHandover {
@@ -45,6 +62,7 @@ export interface ShiftHandoverState {
   path: string;
   branch: string | null;
   is_branch_scoped: boolean;
+  note_source?: ShiftNoteSource;
   sections: ParsedShiftHandover;
 }
 
@@ -86,35 +104,66 @@ export interface CheckReceipt {
   dirty_at_run: boolean;
   mutated_during_run?: boolean;
   working_tree_fingerprint: string | null;
+  fingerprint_scope_version?: number;
+  handover_scope_path?: string | null;
+  handover_scope_branch?: string | null;
+  non_handover_fingerprint?: string | null;
   output_tail: string;
 }
 
 export interface EvaluatedCheckReceipt extends CheckReceipt {
   freshness: 'fresh' | 'stale' | 'unknown';
+  snapshot_status: SnapshotStatus;
   stale_reason: string | null;
 }
 
-function runGit(root: string, args: string[]): string | null {
-  try {
-    return execFileSync('git', args, {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 5000,
-    });
-  } catch {
-    return null;
+export interface ObserveGitOptions {
+  maxBytes?: number;
+  deadlineMs?: number;
+}
+
+interface ObserveBudget {
+  deadlineAt: number;
+  remainingBytes: number;
+  exceeded: boolean;
+}
+
+interface GitCmdResult {
+  ok: boolean;
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  error: boolean;
+}
+
+const PLACEHOLDER_RE = /^(?:none\.?$|not recorded\.?$|todo:)/i;
+const toGitPath = (p: string): string => (sep === '\\' ? p.replace(/\\/g, '/') : p);
+const realPathSafe = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+
+function runGitCmd(root: string, args: string[], budget: ObserveBudget, forceCLocale = false): GitCmdResult {
+  const remainingMs = budget.deadlineAt - Date.now();
+  if (budget.exceeded || remainingMs <= 0 || budget.remainingBytes < 0) {
+    budget.exceeded = true;
+    return { ok: false, status: null, stdout: '', stderr: '', error: true };
   }
+  const res = spawnSync('git', args, {
+    cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: forceCLocale ? { ...process.env, LC_ALL: 'C', LANG: 'C' } : undefined,
+    maxBuffer: Math.max(1, Math.min(16 * 1024 * 1024, budget.remainingBytes + 1)),
+    timeout: Math.min(5000, remainingMs),
+  });
+  const stdout = res.stdout ?? '';
+  const stderr = res.stderr ?? '';
+  const usedBytes = Buffer.byteLength(stdout, 'utf8') + Buffer.byteLength(stderr, 'utf8');
+  if (res.error || res.signal || Date.now() >= budget.deadlineAt || (budget.remainingBytes -= usedBytes) < 0) {
+    budget.exceeded = true;
+    return { ok: false, status: res.status, stdout: '', stderr: '', error: true };
+  }
+  return { ok: res.status === 0, status: res.status, stdout, stderr, error: false };
 }
 
 function slugifySegment(value: string, maxLen: number): string {
-  const cleaned = value
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^[.-]+|[.-]+$/g, '');
+  const cleaned = value.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/-+/g, '-').replace(/^[.-]+|[.-]+$/g, '');
   if (!cleaned || cleaned === '.' || cleaned === '..') return 'shift';
   return cleaned.slice(0, maxLen).replace(/[.-]+$/g, '') || 'shift';
 }
@@ -139,150 +188,316 @@ function parsePorcelainZ(raw: string): PorcelainEntry[] {
     const token = tokens[i];
     if (!token || token.length < 4) continue;
     const xy = token.slice(0, 2);
-    const path = token.slice(3);
-    let origPath: string | undefined;
-    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
-      origPath = tokens[i + 1] || undefined;
-      i += 1;
-    }
-    entries.push({ xy, path, origPath });
+    const origPath = /[RC]/.test(xy) ? tokens[(i += 1)] || undefined : undefined;
+    entries.push({ xy, path: token.slice(3), origPath });
   }
   return entries;
 }
 
-function hashUntrackedPath(root: string, relPath: string): string | null {
+function hashUntrackedPath(root: string, relPath: string, budget?: ObserveBudget): string | null {
   const absPath = join(root, relPath);
   try {
     const st = lstatSync(absPath);
     if (st.isSymbolicLink()) {
-      const linkHash = createHash('sha256').update(readlinkSync(absPath), 'utf8').digest('hex').slice(0, 16);
-      return `${relPath}:symlink:${linkHash}`;
+      const target = readlinkSync(absPath);
+      if (budget && (budget.remainingBytes -= Buffer.byteLength(target, 'utf8')) < 0) { budget.exceeded = true; return null; }
+      return `${relPath}:symlink:${createHash('sha256').update(target, 'utf8').digest('hex').slice(0, 16)}`;
     }
-    if (st.isFile()) {
-      if (st.size <= MAX_UNTRACKED_HASH_BYTES) {
-        const contentHash = createHash('sha256').update(readFileSync(absPath)).digest('hex').slice(0, 16);
-        return `${relPath}:file:${st.mode & 0o777}:${st.size}:${contentHash}`;
-      }
+    if (!st.isFile()) return null;
+    const maxRead = Math.min(MAX_UNTRACKED_HASH_BYTES, budget ? budget.remainingBytes : MAX_UNTRACKED_HASH_BYTES);
+    if (maxRead < 0 || st.size > maxRead) {
+      if (budget && st.size > budget.remainingBytes) budget.exceeded = true;
       return null;
     }
-    return null;
+    const fd = openSync(absPath, 'r');
+    try {
+      const hash = createHash('sha256');
+      const buf = Buffer.allocUnsafe(Math.min(65536, maxRead + 1));
+      let total = 0;
+      for (;;) {
+        const n = readSync(fd, buf, 0, Math.min(buf.length, maxRead - total + 1), null);
+        if (n <= 0) break;
+        total += n;
+        if (total > maxRead) { if (budget) budget.exceeded = true; return null; }
+        hash.update(buf.subarray(0, n));
+      }
+      if (budget) budget.remainingBytes -= total;
+      return `${relPath}:file:${st.mode & 0o777}:${total}:${hash.digest('hex').slice(0, 16)}`;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return null;
   }
 }
 
-function isNestedGitWorktree(absPath: string): boolean {
-  try {
-    return lstatSync(absPath).isDirectory() && existsSync(join(absPath, '.git'));
-  } catch {
-    return false;
+const isNestedGitWorktree = (absPath: string): boolean => { try { return lstatSync(absPath).isDirectory() && existsSync(join(absPath, '.git')); } catch { return false; } };
+
+function decodeGitCQuoted(raw: string, start: number): { value: string; next: number } | null {
+  if (raw[start] !== '"') return null;
+  const escMap: Record<string, number> = { '"': 34, '\\': 92, a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+  const bytes: number[] = [];
+  let litStart = start + 1;
+  const flush = (end: number) => { if (end > litStart) bytes.push(...Buffer.from(raw.slice(litStart, end), 'utf8')); };
+  for (let i = start + 1; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '"') { flush(i); return { value: Buffer.from(bytes).toString('utf8'), next: i + 1 }; }
+    if (ch !== '\\') continue;
+    flush(i);
+    const esc = raw[i + 1];
+    if (esc === undefined) return null;
+    if (/^[0-7]{3}/.test(raw.slice(i + 1, i + 4))) { bytes.push(Number.parseInt(raw.slice(i + 1, i + 4), 8)); i += 3; }
+    else if (escMap[esc] !== undefined) { bytes.push(escMap[esc]); i += 1; }
+    else return null;
+    litStart = i + 1;
   }
+  return null;
 }
 
-export function observeGitState(root: string, depth = 0): ObservedGitState {
-  const inside = runGit(root, ['rev-parse', '--is-inside-work-tree']);
-  if (!inside || inside.trim() !== 'true') {
+function parseDiffHeaderSamePath(headerLine: string, hasRenameOrCopy: boolean): { ok: boolean; samePath: string | null } {
+  const rest = headerLine.slice('diff --git '.length);
+  if (!rest) return { ok: false, samePath: null };
+  if (rest.startsWith('"')) {
+    const first = decodeGitCQuoted(rest, 0);
+    if (!first || rest[first.next] !== ' ') return { ok: false, samePath: null };
+    const rhsStart = first.next + 1;
+    const second = rest[rhsStart] === '"' ? decodeGitCQuoted(rest, rhsStart) : { value: rest.slice(rhsStart), next: rest.length };
+    if (!second || second.next !== rest.length || !first.value.startsWith('a/') || !second.value.startsWith('b/')) return { ok: false, samePath: null };
+    if (hasRenameOrCopy) return { ok: true, samePath: null };
+    const p1 = first.value.slice(2);
+    return p1 === second.value.slice(2) ? { ok: true, samePath: p1 } : { ok: false, samePath: null };
+  }
+  if (hasRenameOrCopy) return { ok: true, samePath: null };
+  const len = (rest.length - 5) / 2;
+  if (Number.isInteger(len) && len > 0 && rest.startsWith('a/') && rest[2 + len] === ' ' && rest.slice(3 + len, 5 + len) === 'b/') {
+    const p1 = rest.slice(2, 2 + len);
+    if (p1 === rest.slice(5 + len)) return { ok: true, samePath: p1 };
+  }
+  return { ok: false, samePath: null };
+}
+
+function filterCapturedDiff(rawDiff: string, excludePath: string | null, shouldExclude: boolean, pathPrefix = ''): { ok: boolean; filtered: string; matchedExclude: boolean; paths: Set<string> } {
+  const paths = new Set<string>();
+  if (!rawDiff) return { ok: true, filtered: '', matchedExclude: false, paths };
+  if (!rawDiff.startsWith('diff --git ')) return { ok: false, filtered: '', matchedExclude: false, paths };
+  const starts: number[] = [0];
+  for (let idx = 0; (idx = rawDiff.indexOf('\ndiff --git ', idx)) !== -1; idx += 1) starts.push(idx + 1);
+  const kept: string[] = [];
+  let matchedExclude = false;
+  for (let i = 0; i < starts.length; i += 1) {
+    const chunk = rawDiff.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : rawDiff.length);
+    const nl = chunk.indexOf('\n');
+    const firstLine = (nl === -1 ? chunk : chunk.slice(0, nl)).replace(/\r$/, '');
+    const bodyMarker = chunk.search(/\r?\n(?:@@ |GIT binary patch\r?\n|Binary files )/);
+    const headerPart = bodyMarker === -1 ? chunk : chunk.slice(0, bodyMarker);
+    const hasRenameOrCopy = /^(?:rename|copy) (?:from|to) /m.test(headerPart);
+    const parsed = parseDiffHeaderSamePath(firstLine, hasRenameOrCopy);
+    if (!parsed.ok) return { ok: false, filtered: '', matchedExclude: false, paths };
+    if (hasRenameOrCopy) {
+      for (const hLine of headerPart.split(/\r?\n/)) {
+        const m = hLine.match(/^(?:rename (?:from|to)|copy to) (.+)$/);
+        if (!m) continue;
+        const decoded = m[1].startsWith('"') ? decodeGitCQuoted(m[1], 0) : { value: m[1], next: m[1].length };
+        if (!decoded || decoded.next !== m[1].length) return { ok: false, filtered: '', matchedExclude: false, paths };
+        paths.add(`${pathPrefix}${decoded.value}`);
+      }
+    }
+    const normalizedPath = parsed.samePath !== null ? `${pathPrefix}${parsed.samePath}` : null;
+    if (normalizedPath !== null) paths.add(normalizedPath);
+    const isTarget = Boolean(excludePath && normalizedPath === excludePath);
+    if (isTarget) matchedExclude = true;
+    if (!(isTarget && shouldExclude)) kept.push(chunk);
+  }
+  return { ok: true, filtered: kept.join(''), matchedExclude, paths };
+}
+
+export function computeNonHandoverFromCaptured(input: {
+  headSha: string | null;
+  handoverScopePath: string | null;
+  trackedEntries: PorcelainEntry[];
+  untrackedByPath: Array<{ path: string; hash: string }>;
+  nestedByPath: Array<{ path: string; hash: string }>;
+  diffWorking: string;
+  diffCached: string;
+  diffPathPrefix?: string;
+}): { fingerprint: string | null; inconsistent: boolean } {
+  const fail = (inconsistent = false) => ({ fingerprint: null, inconsistent });
+  const scopePath = input.handoverScopePath;
+  const prefix = input.diffPathPrefix ?? '';
+  const nestedPaths = new Set(input.nestedByPath.map((n) => n.path));
+  if (prefix && input.trackedEntries.some((e) => e.xy !== '??' && !nestedPaths.has(e.path.replace(/\/+$/, '')) && (!e.path.startsWith(prefix) || Boolean(e.origPath && !e.origPath.startsWith(prefix))))) {
+    return fail(true);
+  }
+  const handoverEntry = scopePath ? input.trackedEntries.find((e) => e.path === scopePath || e.origPath === scopePath) : undefined;
+  const canExclude = Boolean(
+    scopePath && !scopePath.startsWith('..') && handoverEntry && !handoverEntry.origPath &&
+    handoverEntry.path === scopePath && !/[URC]/.test(handoverEntry.xy) && !nestedPaths.has(scopePath),
+  );
+  const working = filterCapturedDiff(input.diffWorking, scopePath, canExclude, prefix);
+  const cached = filterCapturedDiff(input.diffCached, scopePath, canExclude, prefix);
+  if (!working.ok || !cached.ok) return fail();
+  const workPaths = new Set<string>();
+  const cachePaths = new Set<string>();
+  for (const e of input.trackedEntries) {
+    if (e.xy === '??') continue;
+    const norm = e.path.replace(/\/+$/, '');
+    const add = (set: Set<string>) => { set.add(e.path); set.add(norm); if (e.origPath) set.add(e.origPath); };
+    if (e.xy[1] !== ' ') add(workPaths);
+    if (e.xy[0] !== ' ') add(cachePaths);
+    if (!e.origPath && !/[URC]/.test(e.xy) && !nestedPaths.has(norm)) {
+      if ((e.xy[1] !== ' ' && !working.paths.has(e.path)) || (e.xy[0] !== ' ' && !cached.paths.has(e.path))) return fail(true);
+    }
+  }
+  for (const p of working.paths) if (!workPaths.has(p)) return fail(true);
+  for (const p of cached.paths) if (!cachePaths.has(p)) return fail(true);
+  const inPrefix = Boolean(handoverEntry && handoverEntry.xy !== '??' && (!prefix || handoverEntry.path.startsWith(prefix)));
+  if ((working.matchedExclude && !(inPrefix && handoverEntry!.xy[1] !== ' ')) || (cached.matchedExclude && !(inPrefix && handoverEntry!.xy[0] !== ' '))) {
+    return fail(true);
+  }
+  if (!scopePath || scopePath.startsWith('..')) return fail();
+  const h = createHash('sha256');
+  const put = (tag: string, value: string) => h.update(`${tag}:${Buffer.byteLength(value, 'utf8')}:${value}\0`);
+  put('head', input.headSha ?? 'no-head');
+  put('scope', scopePath);
+  for (const e of input.trackedEntries) if (!(canExclude && e === handoverEntry)) put('st', e.origPath ? `${e.xy}\t${e.origPath}\t${e.path}` : `${e.xy}\t${e.path}`);
+  for (const u of input.untrackedByPath) if (!(canExclude && u.path === scopePath)) put('untr', u.hash);
+  for (const n of input.nestedByPath) put('sub', n.hash);
+  put('diff', working.filtered);
+  put('cached', cached.filtered);
+  return { fingerprint: h.digest('hex').slice(0, 16), inconsistent: false };
+}
+
+function branchRelativePath(branch: string | null): { relativePath: string; isBranchScoped: boolean } {
+  const isDefault = branch === null || DEFAULT_BRANCHES.has(branch);
+  return {
+    relativePath: isDefault ? '.osc/handover.md' : `.osc/shifts/${sanitizeBranchSlug(branch)}.md`,
+    isBranchScoped: !isDefault,
+  };
+}
+
+function resolveActiveHandoverScopePath(root: string, realGitRoot: string, branch: string | null): string | null {
+  const absRoot = resolve(root);
+  const { relativePath, isBranchScoped } = branchRelativePath(branch);
+  const activeRel = isBranchScoped && !isContained(absRoot, join(absRoot, relativePath), 'file') && isContained(absRoot, join(absRoot, '.osc/handover.md'), 'file')
+    ? '.osc/handover.md'
+    : relativePath;
+  const gitRel = toGitPath(relative(realGitRoot, join(realPathSafe(absRoot), activeRel))).replace(/\/+$/, '');
+  return !gitRel || gitRel.startsWith('..') ? null : gitRel;
+}
+
+export function observeGitState(root: string, depth = 0, options?: ObserveGitOptions, sharedBudget?: ObserveBudget): ObservedGitState {
+  const budget: ObserveBudget = sharedBudget ?? {
+    deadlineAt: Date.now() + (options?.deadlineMs ?? OBSERVE_DEADLINE_MS),
+    remainingBytes: options?.maxBytes ?? OBSERVE_MAX_BYTES,
+    exceeded: false,
+  };
+  const git = (args: string[], forceCLocale = false) => runGitCmd(root, args, budget, forceCLocale);
+  const inside = git(['rev-parse', '--is-inside-work-tree'], true);
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    const confirmedNotGit = !inside.error && !process.env.GIT_DIR && !existsSync(join(root, '.git')) && (
+      (inside.ok && inside.stdout.trim() === 'false') ||
+      (inside.status === 128 && /^fatal:\s+not a git repository \(or any /im.test(inside.stderr))
+    );
     return {
-      is_git_repo: false,
-      branch: null,
-      is_default_branch: true,
-      head_sha: null,
-      head_short: null,
-      head_subject: null,
-      dirty_count: 0,
-      dirty_files: [],
-      diff_stat: null,
-      working_tree_fingerprint: null,
+      is_git_repo: false, branch: null, is_default_branch: true, head_sha: null, head_short: null, head_subject: null,
+      dirty_count: 0, dirty_files: [], diff_stat: null, working_tree_fingerprint: null,
+      handover_scope_path: null, non_handover_fingerprint: null, identity_ok: confirmedNotGit, observation_ok: confirmedNotGit,
     };
   }
-  const gitTopLevel = runGit(root, ['rev-parse', '--show-toplevel'])?.trim() || root;
-  const realGitRoot = (() => { try { return realpathSync(gitTopLevel); } catch { return resolve(gitTopLevel); } })();
-  const realOscState = (() => {
-    const absRoot = resolve(root);
-    const realRoot = (() => { try { return realpathSync(absRoot); } catch { return absRoot; } })();
-    return relative(realGitRoot, join(realRoot, '.osc', 'state')).replace(/\\/g, '/').replace(/\/+$/, '');
-  })();
-  const branchRaw = runGit(root, ['symbolic-ref', '--quiet', '--short', 'HEAD'])?.trim() ?? null;
-  const branch = branchRaw || null;
-  const headSha = runGit(root, ['rev-parse', '--verify', 'HEAD'])?.trim() || null;
-  const headShort = headSha ? headSha.slice(0, 7) : null;
-  const headSubjectRaw = headSha ? runGit(root, ['log', '-1', '--pretty=%s'])?.trim() ?? null : null;
-  const headSubject = headSubjectRaw ? redactPacketText(headSubjectRaw, 120) : null;
-  const statusPorcelain = runGit(root, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '-z']);
-  const diffWorking = runGit(root, ['diff', '--no-color', '--binary']);
-  const diffCached = runGit(root, ['diff', '--cached', '--no-color', '--binary']);
-  const trackedEntries = statusPorcelain === null
-    ? []
-    : parsePorcelainZ(statusPorcelain).filter(
-      (entry) =>
-        entry.path !== '.osc/state' &&
-        !entry.path.startsWith('.osc/state/') &&
-        (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
-    );
-  const dirtyFiles = trackedEntries
-    .slice(0, 20)
-    .map((entry) => redactPacketText(entry.path, 120))
-    .filter(Boolean);
-  const diffStatRaw = runGit(root, ['diff', '--stat']) ?? '';
-  const diffStatSummary = diffStatRaw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? null;
+  const topRes = git(['rev-parse', '--show-toplevel']);
+  const realGitRoot = realPathSafe(topRes.ok && topRes.stdout.trim() ? topRes.stdout.trim() : root);
+  const realRoot = realPathSafe(root);
+  const cwdRelFromGit = toGitPath(relative(realGitRoot, realRoot)).replace(/\/+$/, '');
+  const realOscState = toGitPath(relative(realGitRoot, join(realRoot, '.osc', 'state'))).replace(/\/+$/, '');
 
-  let fingerprintValid = statusPorcelain !== null && diffWorking !== null && diffCached !== null;
-  const statusFingerprintLines = trackedEntries.map((entry) =>
-    entry.origPath ? `${entry.xy} ${entry.origPath} -> ${entry.path}` : `${entry.xy} ${entry.path}`,
+  let branch: string | null = null;
+  let headSha: string | null = null;
+  let headLookupOk = topRes.ok;
+  const revHead = git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  const revTrim = revHead.stdout.trim();
+  if (revHead.ok && GIT_OID_PATTERN.test(revTrim)) {
+    headSha = revTrim;
+    const symShort = git(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+    if (symShort.ok && symShort.stdout.trim()) branch = symShort.stdout.trim();
+    else if (!symShort.error && symShort.status === 1) branch = null;
+    else headLookupOk = false;
+  } else if (!revHead.error) {
+    const symFull = git(['symbolic-ref', '--quiet', 'HEAD']);
+    const fullRef = symFull.stdout.trim();
+    if (symFull.ok && fullRef) {
+      branch = fullRef.startsWith('refs/heads/') ? fullRef.slice('refs/heads/'.length) : fullRef;
+      const existsRef = git(['show-ref', '--exists', fullRef]);
+      if (existsRef.error || existsRef.status !== 2) headLookupOk = false;
+    } else headLookupOk = false;
+  } else headLookupOk = false;
+
+  const headShort = headSha ? headSha.slice(0, 7) : null;
+  const headSubjectRes = headSha ? git(['log', '-1', '--pretty=%s']) : null;
+  const headSubject = headSubjectRes?.ok && headSubjectRes.stdout.trim() ? redactPacketText(headSubjectRes.stdout.trim(), 120) : null;
+  const statusRes = git(['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none', '-z']);
+  const diffWorkRes = git(['diff', '--no-color', '--binary']);
+  const diffCachedRes = git(['diff', '--cached', '--no-color', '--binary']);
+  const trackedEntries = !statusRes.ok ? [] : parsePorcelainZ(statusRes.stdout).filter((entry) =>
+    entry.path !== '.osc/state' && !entry.path.startsWith('.osc/state/') &&
+    (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
   );
-  const untrackedFingerprints: string[] = [];
-  const nestedFingerprints: string[] = [];
+  const dirtyFiles = trackedEntries.slice(0, 20).map((entry) => redactPacketText(entry.path, 120)).filter(Boolean);
+  const diffStatRes = git(['diff', '--stat']);
+  const diffStatSummary = (diffStatRes.ok ? diffStatRes.stdout : '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) ?? null;
+
+  const expired = () => budget.exceeded || Date.now() >= budget.deadlineAt;
+  let fingerprintValid = headLookupOk && statusRes.ok && diffWorkRes.ok && diffCachedRes.ok && !expired();
+  const statusFingerprintLines = trackedEntries.map((e) => (e.origPath ? `${e.xy} ${e.origPath} -> ${e.path}` : `${e.xy} ${e.path}`));
+  const untrackedByPath: Array<{ path: string; hash: string }> = [];
+  const nestedByPath: Array<{ path: string; hash: string }> = [];
   if (fingerprintValid) {
     for (const entry of trackedEntries) {
+      if (expired()) { fingerprintValid = false; break; }
       const normalizedRel = entry.path.replace(/\/+$/, '');
       const absEntry = join(realGitRoot, normalizedRel);
       if (isNestedGitWorktree(absEntry)) {
-        if (depth >= MAX_SUBMODULE_DEPTH) {
-          fingerprintValid = false;
-          break;
-        }
-        const subState = observeGitState(absEntry, depth + 1);
-        if (!subState.is_git_repo || !subState.working_tree_fingerprint) {
-          fingerprintValid = false;
-          break;
-        }
-        nestedFingerprints.push(`sub:${normalizedRel}:${subState.head_sha ?? 'none'}:${subState.working_tree_fingerprint}`);
+        if (depth >= MAX_SUBMODULE_DEPTH) { fingerprintValid = false; break; }
+        const subState = observeGitState(absEntry, depth + 1, options, budget);
+        if (!subState.is_git_repo || !subState.working_tree_fingerprint) { fingerprintValid = false; break; }
+        nestedByPath.push({ path: normalizedRel, hash: `sub:${normalizedRel}:${subState.head_sha ?? 'none'}:${subState.working_tree_fingerprint}` });
       } else if (entry.xy === '??') {
-        const hashed = hashUntrackedPath(realGitRoot, entry.path);
-        if (hashed === null) {
-          fingerprintValid = false;
-          break;
-        }
-        untrackedFingerprints.push(hashed);
+        const hashed = hashUntrackedPath(realGitRoot, entry.path, budget);
+        if (hashed === null) { fingerprintValid = false; break; }
+        untrackedByPath.push({ path: entry.path, hash: hashed });
       }
     }
+    if (expired()) fingerprintValid = false;
   }
+
+  const diffRelCfg = cwdRelFromGit && !cwdRelFromGit.startsWith('..') && depth === 0
+    ? git(['config', '--bool', '--get', 'diff.relative'])
+    : null;
+  const diffPathPrefix = diffRelCfg?.ok && diffRelCfg.stdout.trim() === 'true' ? `${cwdRelFromGit}/` : '';
+  const handoverScopePath = headLookupOk && depth === 0 ? resolveActiveHandoverScopePath(root, realGitRoot, branch) : null;
+  const subset = fingerprintValid && depth === 0
+    ? computeNonHandoverFromCaptured({
+      headSha, handoverScopePath, trackedEntries, untrackedByPath, nestedByPath,
+      diffWorking: diffWorkRes.stdout, diffCached: diffCachedRes.stdout, diffPathPrefix,
+    })
+    : { fingerprint: null, inconsistent: false };
+  if (subset.inconsistent || expired()) fingerprintValid = false;
+
   const workingTreeFingerprint = fingerprintValid
     ? createHash('sha256').update([
-      headSha ?? 'no-head',
-      ...statusFingerprintLines,
-      '---untracked---',
-      ...untrackedFingerprints,
-      '---nested---',
-      ...nestedFingerprints,
-      '---diff---',
-      diffWorking!,
-      '---cached---',
-      diffCached!,
+      headSha ?? 'no-head', ...statusFingerprintLines, '---untracked---', ...untrackedByPath.map((u) => u.hash),
+      '---nested---', ...nestedByPath.map((n) => n.hash), '---diff---', diffWorkRes.stdout, '---cached---', diffCachedRes.stdout,
     ].join('\n'), 'utf8').digest('hex').slice(0, 16)
     : null;
+  const finalValid = fingerprintValid && !expired();
 
   return {
-    is_git_repo: true,
-    branch,
-    is_default_branch: branch === null || DEFAULT_BRANCHES.has(branch),
-    head_sha: headSha,
-    head_short: headShort,
-    head_subject: headSubject,
-    dirty_count: trackedEntries.length,
-    dirty_files: dirtyFiles,
+    is_git_repo: true, branch, is_default_branch: branch === null || DEFAULT_BRANCHES.has(branch),
+    head_sha: headSha, head_short: headShort, head_subject: headSubject,
+    dirty_count: trackedEntries.length, dirty_files: dirtyFiles,
     diff_stat: diffStatSummary ? redactPacketText(diffStatSummary, 120) : null,
-    working_tree_fingerprint: workingTreeFingerprint,
+    working_tree_fingerprint: finalValid ? workingTreeFingerprint : null,
+    handover_scope_path: handoverScopePath, non_handover_fingerprint: finalValid ? subset.fingerprint : null,
+    identity_ok: headLookupOk, observation_ok: finalValid,
   };
 }
 
@@ -293,178 +508,292 @@ export function resolveShiftTarget(
 ): { relativePath: string; absolutePath: string; branch: string | null; isBranchScoped: boolean } {
   const observed = gitState ?? observeGitState(root);
   const branch = explicitBranch?.trim() || observed.branch;
-  const isDefault = branch === null || DEFAULT_BRANCHES.has(branch);
-  const relativePath = isDefault
-    ? '.osc/handover.md'
-    : `.osc/shifts/${sanitizeBranchSlug(branch)}.md`;
-  return {
-    relativePath,
-    absolutePath: join(root, relativePath),
-    branch,
-    isBranchScoped: !isDefault,
-  };
+  const { relativePath, isBranchScoped } = branchRelativePath(branch);
+  return { relativePath, absolutePath: join(root, relativePath), branch, isBranchScoped };
 }
 
-function parseBulletSection(body: string): string[] {
+interface MdSpan {
+  isProtected: boolean;
+  text: string;
+}
+
+interface MdLineInfo {
+  raw: string;
+  line: string;
+  start: number;
+  end: number;
+  inFence: boolean;
+  skipHeading: boolean;
+  endedInComment: boolean;
+  visible: string;
+  spans: MdSpan[];
+}
+
+function frontMatterEndOffset(text: string): number {
+  const first = text.match(/^\uFEFF?---[ \t]*\r?\n/);
+  if (!first) return 0;
+  let pos = first[0].length;
+  for (const raw of text.slice(pos).match(/[^\n]*\n|[^\n]+/g) ?? []) {
+    pos += raw.length;
+    if (/^(?:---|\.\.\.)[ \t]*\r?\n?$/.test(raw)) return pos;
+  }
+  return 0;
+}
+
+function walkMarkdownLines(text: string, skipFrontMatter = false, initialInComment = false): MdLineInfo[] {
+  const out: MdLineInfo[] = [];
+  let fence: { ch: string; len: number } | null = null;
+  let inComment = initialInComment;
+  let codeCloseAt = 0;
+  let offset = 0;
+  const fmEnd = skipFrontMatter ? frontMatterEndOffset(text) : 0;
+  for (const raw of text.match(/[^\n]*\n|[^\n]+/g) ?? []) {
+    const start = offset;
+    offset += raw.length;
+    const line = raw.replace(/\r?\n$/, '');
+    const push = (inFence: boolean, skipHeading: boolean, visible: string, spans: MdSpan[], endedInComment = inComment) =>
+      out.push({ raw, line, start, end: offset, inFence, skipHeading, endedInComment, visible, spans });
+    if (start < fmEnd) { push(false, true, '', [{ isProtected: true, text: raw }], false); continue; }
+    if (codeCloseAt >= offset) {
+      push(false, true, line, [{ isProtected: false, text: raw }], false);
+      if (codeCloseAt === offset) codeCloseAt = 0;
+      continue;
+    }
+    if (fence) {
+      push(true, true, line, [{ isProtected: true, text: raw }], false);
+      const close = line.match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0] === fence.ch && close[1].length >= fence.len) fence = null;
+      continue;
+    }
+    const startedInCode = codeCloseAt > start;
+    const openFence = !inComment && !startedInCode ? line.match(/^[ \t]{0,3}(`{3,}|~{3,})/) : null;
+    if (openFence) {
+      fence = { ch: openFence[1][0], len: openFence[1].length };
+      push(true, true, line, [{ isProtected: true, text: raw }], false);
+      continue;
+    }
+    const startedInComment = inComment;
+    const spans: MdSpan[] = [];
+    let pos = startedInCode ? codeCloseAt - start : 0;
+    if (startedInCode) codeCloseAt = 0;
+    if (inComment) {
+      const end = raw.indexOf('-->');
+      if (end < 0) { push(false, true, '', [{ isProtected: true, text: raw }], true); continue; }
+      spans.push({ isProtected: true, text: raw.slice(0, end + 3) });
+      inComment = false;
+      pos = end + 3;
+    }
+    let visStart = startedInCode ? 0 : pos;
+    const flushVis = (end: number) => { if (end > visStart) spans.push({ isProtected: false, text: raw.slice(visStart, end) }); };
+    const isHeadingLine = !startedInCode && /^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(line);
+    while (pos < raw.length) {
+      if (raw[pos] === '\\' && pos + 1 < raw.length) { pos += 2; continue; }
+      if (raw[pos] === '`') {
+        const ticks = raw.slice(pos).match(/^`+/)![0];
+        const afterOpen = start + pos + ticks.length;
+        const tail = isHeadingLine ? raw.slice(pos + ticks.length) : text.slice(afterOpen);
+        const paraBreak = isHeadingLine ? -1 : tail.search(/\r?\n(?:[ \t]*\r?\n|[ \t]{0,3}(?:<!--|#{1,6}(?:[ \t]|(?=\r?\n|$))|`{3,}|~{3,}|>))/);
+        const m = new RegExp(`(?<!\`)${ticks}(?!\`)`).exec(paraBreak < 0 ? tail : tail.slice(0, paraBreak));
+        if (!m) { pos += ticks.length; continue; }
+        const closeGlobal = afterOpen + m.index + ticks.length;
+        if (closeGlobal > offset) { codeCloseAt = closeGlobal; pos = raw.length; break; }
+        pos = closeGlobal - start;
+        continue;
+      }
+      if (raw.startsWith('<!--', pos)) {
+        flushVis(pos);
+        const close = raw.indexOf('-->', pos + 4);
+        if (close < 0) { spans.push({ isProtected: true, text: raw.slice(pos) }); inComment = true; visStart = raw.length; break; }
+        spans.push({ isProtected: true, text: raw.slice(pos, close + 3) });
+        pos = close + 3;
+        visStart = pos;
+        continue;
+      }
+      pos += 1;
+    }
+    flushVis(raw.length);
+    const visible = spans.filter((s) => !s.isProtected).map((s) => s.text).join('').replace(/\r?\n$/, '');
+    push(false, startedInComment || startedInCode || Boolean(spans[0]?.isProtected), visible, spans, inComment);
+  }
+  return out;
+}
+
+function scanHandoverSections(markdown: string): Array<{ headingLower: string; headingStart: number; bodyStart: number; bodyEnd: number; body: string; bodyStartsInComment: boolean }> {
+  const spans: Array<{ headingLower: string; headingStart: number; bodyStart: number; bodyStartsInComment: boolean }> = [];
+  for (const info of walkMarkdownLines(markdown, true)) {
+    if (info.inFence || info.skipHeading) continue;
+    const heading = info.visible.match(/^##[ \t]+(.+)$/);
+    if (!heading) continue;
+    const cleaned = heading[1].replace(/[ \t]+#+[ \t]*$/, '').trim().replace(/\s+/g, ' ').toLowerCase();
+    if (cleaned) spans.push({ headingLower: cleaned, headingStart: info.start, bodyStart: info.end, bodyStartsInComment: info.endedInComment });
+  }
+  return spans.map((s, i) => {
+    const bodyEnd = i + 1 < spans.length ? spans[i + 1].headingStart : markdown.length;
+    return { ...s, bodyEnd, body: markdown.slice(s.bodyStart, bodyEnd) };
+  });
+}
+
+function parseBulletSection(body: string, startInComment = false): string[] {
   const items: string[] = [];
-  for (const rawLine of body.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('<!--')) continue;
+  for (const info of walkMarkdownLines(body, false, startInComment)) {
+    if (info.inFence) continue;
+    const trimmed = info.visible.trim();
+    if (!trimmed) continue;
     const bullet = trimmed.match(/^[-*]\s+(.+)$/);
     const text = bullet ? bullet[1].trim() : trimmed;
-    if (!text || /^none\.?$/i.test(text) || /^not recorded\.?$/i.test(text) || /^todo:/i.test(text)) continue;
+    if (!text || PLACEHOLDER_RE.test(text)) continue;
     items.push(redactPacketText(text, 220));
   }
   return items;
 }
 
-function parseTextSection(body: string): string {
-  const lines = body
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !line.startsWith('<!--'));
-  const joined = lines.join(' ').trim();
-  if (!joined || /^none\.?$/i.test(joined) || /^not recorded\.?$/i.test(joined) || /^todo:/i.test(joined)) return '';
+function parseTextSection(body: string, startInComment = false): string {
+  const joined = walkMarkdownLines(body, false, startInComment).filter((i) => !i.inFence).map((i) => i.visible.trim()).filter(Boolean).join(' ').trim();
+  if (!joined || PLACEHOLDER_RE.test(joined)) return '';
   return redactPacketText(joined, 320);
 }
 
 export function parseShiftHandoverMarkdown(markdown: string): ParsedShiftHandover {
-  const sections = new Map<string, string>();
-  for (const section of parseMarkdownSections(markdown)) {
-    sections.set(section.heading.toLowerCase(), section.body);
-  }
+  const sections = new Map<string, { body: string; bodyStartsInComment: boolean }>();
+  for (const section of scanHandoverSections(markdown)) sections.set(section.headingLower, section);
+  const pick = (...keys: string[]) => keys.map((k) => sections.get(k)).find(Boolean) ?? { body: '', bodyStartsInComment: false };
+  const text = (...keys: string[]) => { const s = pick(...keys); return parseTextSection(s.body, s.bodyStartsInComment); };
+  const bullets = (...keys: string[]) => { const s = pick(...keys); return parseBulletSection(s.body, s.bodyStartsInComment); };
   return {
-    state: parseTextSection(sections.get('state') ?? ''),
-    decisions: parseBulletSection(sections.get('decisions') ?? ''),
-    dead_ends: parseBulletSection(sections.get('dead ends') ?? sections.get('dead-ends') ?? ''),
-    verified: parseBulletSection(sections.get('verified') ?? ''),
-    next_step: parseTextSection(sections.get('next step') ?? sections.get('next steps') ?? sections.get('next') ?? ''),
+    state: text('state'),
+    decisions: bullets('decisions'),
+    dead_ends: bullets('dead ends', 'dead-ends'),
+    verified: bullets('verified'),
+    next_step: text('next step', 'next steps', 'next'),
   };
 }
 
-function isContainedPath(root: string, targetPath: string): boolean {
+function isContained(root: string, targetPath: string, kind: 'file' | 'dir'): boolean {
   try {
-    const absRoot = resolve(root);
-    const absTarget = resolve(targetPath);
-    assertNoSymlinkComponents(absRoot, absTarget, 'shift path');
-    return isInside(realpathSync(absRoot), realpathSync(absTarget));
+    const st = lstatSync(targetPath);
+    if (kind === 'file' ? !st.isFile() : !st.isDirectory()) return false;
+    assertNoSymlinkComponents(resolve(root), resolve(targetPath), 'shift path');
+    return isInside(realpathSync(resolve(root)), realpathSync(resolve(targetPath)));
   } catch {
     return false;
   }
 }
 
-function isContainedRegularFile(root: string, targetPath: string): boolean {
-  try {
-    if (!lstatSync(targetPath).isFile()) return false;
-    return isContainedPath(root, targetPath);
-  } catch {
-    return false;
-  }
-}
-
-function isContainedDirectory(root: string, targetPath: string): boolean {
-  try {
-    if (!lstatSync(targetPath).isDirectory()) return false;
-    return isContainedPath(root, targetPath);
-  } catch {
-    return false;
-  }
-}
-
-export function readShiftHandover(
-  root: string,
-  explicitBranch?: string,
-  gitState?: ObservedGitState,
-): ShiftHandoverState {
+export function readShiftHandover(root: string, explicitBranch?: string, gitState?: ObservedGitState): ShiftHandoverState {
   const target = resolveShiftTarget(root, explicitBranch, gitState);
-  if (isContainedRegularFile(root, target.absolutePath)) {
-    const content = readFileSync(target.absolutePath, 'utf8');
-    return {
-      present: true,
-      path: target.relativePath,
-      branch: target.branch,
-      is_branch_scoped: target.isBranchScoped,
-      sections: parseShiftHandoverMarkdown(content),
-    };
-  }
-  // On a feature branch without a branch shift yet, fall back read-only to .osc/handover.md if present.
   const fallbackPath = join(root, '.osc', 'handover.md');
-  if (target.isBranchScoped && isContainedRegularFile(root, fallbackPath)) {
-    const content = readFileSync(fallbackPath, 'utf8');
-    return {
-      present: true,
-      path: '.osc/handover.md',
-      branch: target.branch,
-      is_branch_scoped: false,
-      sections: parseShiftHandoverMarkdown(content),
-    };
+  const build = (present: boolean, path: string, is_branch_scoped: boolean, note_source: ShiftNoteSource, filePath?: string): ShiftHandoverState => ({
+    present, path, branch: target.branch, is_branch_scoped, note_source,
+    sections: filePath ? parseShiftHandoverMarkdown(readFileSync(filePath, 'utf8')) : { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' },
+  });
+  if (isContained(root, target.absolutePath, 'file')) {
+    return build(true, target.relativePath, target.isBranchScoped, target.isBranchScoped ? 'branch_file' : 'default_direct', target.absolutePath);
   }
-  return {
-    present: false,
-    path: target.relativePath,
-    branch: target.branch,
-    is_branch_scoped: target.isBranchScoped,
-    sections: { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' },
-  };
+  if (target.isBranchScoped && isContained(root, fallbackPath, 'file')) {
+    return build(true, '.osc/handover.md', false, 'default_fallback', fallbackPath);
+  }
+  return build(false, target.relativePath, target.isBranchScoped, 'none');
 }
 
 export function renderShiftHandoverMarkdown(branch: string | null, sections: ParsedShiftHandover): string {
   const title = branch ? `# Shift Handover: ${branch}` : '# Shift Handover';
-  const formatBullets = (items: string[]) => (items.length ? items.map((item) => `- ${item}`) : ['- None.']);
+  const bullets = (items: string[]) => (items.length ? items.map((item) => `- ${item}`) : ['- None.']);
   return [
-    title,
-    '',
-    '## State',
-    '',
-    sections.state || 'Not recorded.',
-    '',
-    '## Decisions',
-    '',
-    ...formatBullets(sections.decisions),
-    '',
-    '## Dead Ends',
-    '',
-    ...formatBullets(sections.dead_ends),
-    '',
-    '## Verified',
-    '',
-    ...formatBullets(sections.verified),
-    '',
-    '## Next Step',
-    '',
-    sections.next_step || 'Not recorded.',
-    '',
+    title, '', '## State', '', sections.state || 'Not recorded.', '',
+    '## Decisions', '', ...bullets(sections.decisions), '',
+    '## Dead Ends', '', ...bullets(sections.dead_ends), '',
+    '## Verified', '', ...bullets(sections.verified), '',
+    '## Next Step', '', sections.next_step || 'Not recorded.', '',
   ].join('\n');
 }
 
 function dedupeStrings(items: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of items) {
-    const cleaned = redactPacketText(raw, 220);
-    if (!cleaned || seen.has(cleaned)) continue;
-    seen.add(cleaned);
-    out.push(cleaned);
+  return [...new Set(items.map((raw) => redactPacketText(raw, 220)).filter(Boolean))];
+}
+
+function findWinningSectionSpan(content: string, aliases: readonly string[]): { bodyStart: number; bodyEnd: number; isLast: boolean; needsLeadingEol: boolean; bodyStartsInComment: boolean } | null {
+  const sections = scanHandoverSections(content);
+  for (const alias of aliases) {
+    const idx = sections.map((s) => s.headingLower).lastIndexOf(alias);
+    if (idx >= 0) {
+      const s = sections[idx];
+      return { bodyStart: s.bodyStart, bodyEnd: s.bodyEnd, isLast: idx === sections.length - 1, needsLeadingEol: !content.slice(s.headingStart, s.bodyStart).endsWith('\n'), bodyStartsInComment: s.bodyStartsInComment };
+    }
   }
-  return out;
+  return null;
+}
+
+function appendSection(content: string, canonical: string, body: string, eol: string): string {
+  const prefix = !content ? '' : content.endsWith(`${eol}${eol}`) ? '' : content.endsWith(eol) ? eol : `${eol}${eol}`;
+  return `${content}${prefix}## ${canonical}${eol}${eol}${body}${eol}`;
+}
+
+function patchTextSpan(content: string, aliases: readonly string[], canonical: string, value: string, eol: string): string {
+  const cleaned = redactPacketText(value, 320) || 'Not recorded.';
+  const span = findWinningSectionSpan(content, aliases);
+  if (!span) return appendSection(content, canonical, cleaned, eol);
+  const parts: MdSpan[] = [];
+  for (const piece of walkMarkdownLines(content.slice(span.bodyStart, span.bodyEnd), false, span.bodyStartsInComment).flatMap((info) => info.spans)) {
+    const last = parts[parts.length - 1];
+    if (last && last.isProtected === piece.isProtected) last.text += piece.text;
+    else parts.push({ ...piece });
+  }
+  if (!parts.some((p) => p.isProtected)) {
+    return `${content.slice(0, span.bodyStart)}${span.needsLeadingEol ? eol : ''}${eol}${cleaned}${eol}${span.isLast ? '' : eol}${content.slice(span.bodyEnd)}`;
+  }
+  let replaced = false;
+  const rebuilt = parts.map((p) => {
+    if (p.isProtected || !p.text.trim()) return p.text;
+    if (!replaced) {
+      replaced = true;
+      return `${p.text.match(/^[\t \r\n]*/)?.[0] ?? ''}${cleaned}${p.text.match(/[\t \r\n]*$/)?.[0] ?? ''}`;
+    }
+    return p.text.replace(/[^\r\n]/g, '');
+  }).join('');
+  const patchedBody = replaced ? rebuilt : span.bodyStartsInComment ? `${rebuilt}${rebuilt.endsWith('\n') ? '' : eol}${cleaned}${eol}` : `${eol}${cleaned}${eol}${rebuilt}`;
+  return `${content.slice(0, span.bodyStart)}${span.needsLeadingEol ? eol : ''}${patchedBody}${content.slice(span.bodyEnd)}`;
+}
+
+function patchBulletSpan(content: string, aliases: readonly string[], canonical: string, incoming: string[], eol: string): string {
+  const cleaned = dedupeStrings(incoming);
+  if (!cleaned.length) return content;
+  const span = findWinningSectionSpan(content, aliases);
+  if (!span) return appendSection(content, canonical, cleaned.map((item) => `- ${item}`).join(eol), eol);
+  const existingBody = content.slice(span.bodyStart, span.bodyEnd);
+  const existingSet = new Set(parseBulletSection(existingBody, span.bodyStartsInComment));
+  const additions = cleaned.filter((item) => !existingSet.has(item));
+  if (!additions.length) return content;
+  const kept: string[] = [];
+  for (const info of walkMarkdownLines(existingBody, false, span.bodyStartsInComment)) {
+    if (info.spans.some((s) => s.isProtected)) { kept.push(info.raw); continue; }
+    const stripped = info.line.trim().replace(/^[-*]\s+/, '').trim();
+    if (stripped && PLACEHOLDER_RE.test(stripped)) continue;
+    kept.push(info.raw);
+  }
+  while (kept.length && !kept[0].trim()) kept.shift();
+  while (kept.length && !kept[kept.length - 1].trim()) kept.pop();
+  let prefix = kept.join('');
+  if (prefix && !prefix.endsWith('\n')) prefix += eol;
+  const body = `${span.needsLeadingEol ? eol : ''}${span.bodyStartsInComment ? '' : eol}${prefix}${additions.map((item) => `- ${item}`).join(eol)}${eol}${span.isLast ? '' : eol}`;
+  return `${content.slice(0, span.bodyStart)}${body}${content.slice(span.bodyEnd)}`;
 }
 
 export function writeShiftHandover(root: string, options: WriteShiftHandoverOptions = {}): WriteShiftHandoverResult {
   const absRoot = resolve(root);
   const gitState = observeGitState(absRoot);
+  if (!options.branch?.trim() && gitState.identity_ok === false && gitState.branch === null) {
+    throw new Error('Cannot resolve current Git branch for implicit shift handover write; pass --branch <name> explicitly.');
+  }
   const target = resolveShiftTarget(absRoot, options.branch, gitState);
   assertScaffoldWriteDestination(absRoot, target.absolutePath, 'file');
 
   let archivedPath: string | undefined;
-  const existing = !options.reset && isContainedRegularFile(absRoot, target.absolutePath)
-    ? parseShiftHandoverMarkdown(readFileSync(target.absolutePath, 'utf8'))
-    : { state: '', decisions: [], dead_ends: [], verified: [], next_step: '' };
+  const hasExisting = isContained(absRoot, target.absolutePath, 'file');
+  const priorContent = hasExisting ? readFileSync(target.absolutePath, 'utf8') : '';
 
-  if (options.archive && isContainedRegularFile(absRoot, target.absolutePath)) {
-    const now = options.now ?? new Date();
-    const stamp = now.toISOString().replace(/[-:.]/g, '');
+  if (options.archive && hasExisting) {
+    const stamp = (options.now ?? new Date()).toISOString().replace(/[-:.]/g, '');
     const slug = target.branch ? sanitizeBranchSlug(target.branch) : 'handover';
-    const priorContent = readFileSync(target.absolutePath, 'utf8');
     for (let suffix = 0; ; suffix += 1) {
       const relArchive = `.osc/shifts/archive/${stamp}-${slug}${suffix === 0 ? '' : `-${suffix + 1}`}.md`;
       const absArchive = join(absRoot, relArchive);
@@ -481,32 +810,28 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
     }
   }
 
-  const attachBranchChecks = !options.branch || options.branch.trim() === gitState.branch;
-  const freshChecks = attachBranchChecks
-    ? evaluateCheckReceipts(absRoot, gitState)
-      .filter((receipt) => receipt.freshness === 'fresh')
-      .map((receipt) => {
-        const cwdPart = receipt.cwd && receipt.cwd !== '.' ? ` (in ${receipt.cwd})` : '';
-        return `${receipt.command}${cwdPart} -> ${receipt.status.toUpperCase()} (${receipt.head_short ?? 'local'}, ${receipt.duration_ms}ms)`;
-      })
-    : [];
-
-  const verifiedInput = options.verified?.length
-    ? [...existing.verified, ...options.verified]
-    : existing.verified.length > 0
-      ? [...existing.verified, ...freshChecks]
-      : freshChecks;
-
-  const sections: ParsedShiftHandover = {
-    state: options.state !== undefined ? redactPacketText(options.state, 320) : existing.state,
-    decisions: dedupeStrings([...existing.decisions, ...(options.decisions ?? [])]),
-    dead_ends: dedupeStrings([...existing.dead_ends, ...(options.deadEnds ?? [])]),
-    verified: dedupeStrings(verifiedInput),
-    next_step: options.nextStep !== undefined ? redactPacketText(options.nextStep, 320) : existing.next_step,
-  };
+  let output: string;
+  if (options.reset || !hasExisting) {
+    const freshSections: ParsedShiftHandover = {
+      state: options.state !== undefined ? redactPacketText(options.state, 320) : '',
+      decisions: dedupeStrings(options.decisions ?? []),
+      dead_ends: dedupeStrings(options.deadEnds ?? []),
+      verified: dedupeStrings(options.verified ?? []),
+      next_step: options.nextStep !== undefined ? redactPacketText(options.nextStep, 320) : '',
+    };
+    output = renderShiftHandoverMarkdown(target.branch, freshSections);
+  } else {
+    const eol = priorContent.includes('\r\n') ? '\r\n' : '\n';
+    output = priorContent;
+    if (options.state !== undefined) output = patchTextSpan(output, ['state'], 'State', options.state, eol);
+    if (options.decisions?.length) output = patchBulletSpan(output, ['decisions'], 'Decisions', options.decisions, eol);
+    if (options.deadEnds?.length) output = patchBulletSpan(output, ['dead ends', 'dead-ends'], 'Dead Ends', options.deadEnds, eol);
+    if (options.verified?.length) output = patchBulletSpan(output, ['verified'], 'Verified', options.verified, eol);
+    if (options.nextStep !== undefined) output = patchTextSpan(output, ['next step', 'next steps', 'next'], 'Next Step', options.nextStep, eol);
+  }
 
   mkdirSync(dirname(target.absolutePath), { recursive: true });
-  writeFileSync(target.absolutePath, renderShiftHandoverMarkdown(target.branch, sections), 'utf8');
+  writeFileSync(target.absolutePath, output, 'utf8');
 
   return {
     path: target.absolutePath,
@@ -514,17 +839,15 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
     archivedPath,
     branch: target.branch,
     isBranchScoped: target.isBranchScoped,
-    sections,
+    sections: parseShiftHandoverMarkdown(output),
   };
 }
 
 function summarizeOutputTail(stdout: string, stderr: string): string {
   const combined = [stdout, stderr].filter(Boolean).join('\n').trim();
   if (!combined) return '';
-  const lines = combined.split(/\r?\n/).slice(-MAX_CHECK_TAIL_LINES);
-  const redacted = redactSecrets(lines.join('\n')).trim();
-  if (redacted.length <= MAX_CHECK_TAIL_CHARS) return redacted;
-  return `…${redacted.slice(-(MAX_CHECK_TAIL_CHARS - 1)).trimStart()}`;
+  const redacted = redactSecrets(combined.split(/\r?\n/).slice(-MAX_CHECK_TAIL_LINES).join('\n')).trim();
+  return redacted.length <= MAX_CHECK_TAIL_CHARS ? redacted : `…${redacted.slice(-(MAX_CHECK_TAIL_CHARS - 1)).trimStart()}`;
 }
 
 function checkSlug(command: string, argv: string[], branch: string | null, relCwd: string): string {
@@ -537,20 +860,12 @@ function checkSlug(command: string, argv: string[], branch: string | null, relCw
 
 function safeReplayArgv(commandArgs: string[]): string[] | null {
   if (!commandArgs.length) return null;
-  let totalChars = 0;
-  for (const arg of commandArgs) {
-    if (/[\r\n\0]/.test(arg)) return null;
-    if (redactLocalText(arg) !== arg) return null;
-    totalChars += arg.length;
-    if (totalChars > MAX_REPLAY_ARGV_CHARS) return null;
-  }
-  return [...commandArgs];
+  const total = commandArgs.reduce((sum, arg) => (/[\r\n\0]/.test(arg) || redactLocalText(arg) !== arg ? Infinity : sum + arg.length), 0);
+  return total <= MAX_REPLAY_ARGV_CHARS ? [...commandArgs] : null;
 }
 
 function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; lossless: boolean } {
-  const realRoot = (() => { try { return realpathSync(absRoot); } catch { return absRoot; } })();
-  const realExec = (() => { try { return realpathSync(execCwd); } catch { return execCwd; } })();
-  const rel = relative(realRoot, realExec).replace(/\\/g, '/');
+  const rel = toGitPath(relative(realPathSafe(absRoot), realPathSafe(execCwd)));
   if (!rel || rel === '.') return { cwd: '.', lossless: true };
   if (rel.startsWith('..') || /^[A-Za-z]:/.test(rel)) return { cwd: '.', lossless: false };
   const display = redactPacketText(rel, 120);
@@ -559,18 +874,12 @@ function relativeCheckCwd(absRoot: string, execCwd: string): { cwd: string; loss
 
 function ensureOscStateIgnored(root: string): void {
   const oscDir = join(root, '.osc');
-  if (!isContainedDirectory(root, oscDir)) return;
+  if (!isContained(root, oscDir, 'dir')) return;
   const ignorePath = join(oscDir, '.gitignore');
-  if (!existsSync(ignorePath)) {
-    assertScaffoldWriteDestination(root, ignorePath, 'file');
-    writeFileSync(ignorePath, 'state/\n', 'utf8');
-    return;
-  }
-  if (!isContainedRegularFile(root, ignorePath)) return;
-  const current = readFileSync(ignorePath, 'utf8');
-  if (!/^\s*state\/\s*$/m.test(current)) {
-    writeFileSync(ignorePath, `${current.replace(/\s*$/, '')}\nstate/\n`, 'utf8');
-  }
+  const current = existsSync(ignorePath) ? (isContained(root, ignorePath, 'file') ? readFileSync(ignorePath, 'utf8') : null) : '';
+  if (current === null || /^\s*state\/\s*$/m.test(current)) return;
+  assertScaffoldWriteDestination(root, ignorePath, 'file');
+  writeFileSync(ignorePath, current ? `${current.replace(/\s*$/, '')}\nstate/\n` : 'state/\n', 'utf8');
 }
 
 export function runObservedCheck(
@@ -605,108 +914,108 @@ export function runObservedCheck(
   const stderr = [result.stderr ?? '', result.error ? result.error.message : ''].filter(Boolean).join('\n');
 
   const gitAfter = observeGitState(absRoot);
-  const bothObserved = Boolean(gitBefore.working_tree_fingerprint && gitAfter.working_tree_fingerprint);
+  const isReady = (g: ObservedGitState) => g.is_git_repo && g.identity_ok !== false && g.observation_ok !== false;
+  const bothReady = isReady(gitBefore) && isReady(gitAfter);
+  const bothObserved = Boolean(bothReady && gitBefore.working_tree_fingerprint && gitAfter.working_tree_fingerprint);
   const mutatedDuringRun = Boolean(
-    gitBefore.is_git_repo &&
-    gitAfter.is_git_repo &&
+    bothReady &&
     (gitBefore.branch !== gitAfter.branch ||
       gitBefore.head_sha !== gitAfter.head_sha ||
       (bothObserved && gitBefore.working_tree_fingerprint !== gitAfter.working_tree_fingerprint)),
   );
   const fingerprint = bothObserved ? gitBefore.working_tree_fingerprint : null;
+  const nonHandoverFp = bothObserved && !mutatedDuringRun &&
+    gitBefore.non_handover_fingerprint && gitAfter.non_handover_fingerprint &&
+    gitBefore.non_handover_fingerprint === gitAfter.non_handover_fingerprint &&
+    gitBefore.handover_scope_path === gitAfter.handover_scope_path
+    ? gitBefore.non_handover_fingerprint
+    : null;
+  const recordedBranch = gitAfter.identity_ok !== false ? gitAfter.branch : gitBefore.branch;
   const commandDisplay = redactPacketText(commandArgs.join(' '), 180);
   const recordedAt = (options.now ?? new Date()).toISOString();
-  const id = checkSlug(commandDisplay, commandArgs, gitAfter.branch, relCwd);
+  const id = checkSlug(commandDisplay, commandArgs, recordedBranch, relCwd);
 
   const receipt: CheckReceipt = {
-    schema: CHECK_RECEIPT_SCHEMA,
-    id,
-    recorded_at: recordedAt,
-    branch: gitAfter.branch,
-    cwd: relCwd,
-    command: commandDisplay,
-    argv: commandArgs.map((part) => redactPacketText(part, 120)),
+    schema: CHECK_RECEIPT_SCHEMA, id, recorded_at: recordedAt, branch: recordedBranch, cwd: relCwd,
+    command: commandDisplay, argv: commandArgs.map((part) => redactPacketText(part, 120)),
     replay_argv: cwdLossless ? safeReplayArgv(commandArgs) : null,
-    exit_code: exitCode,
-    status: exitCode === 0 ? 'pass' : 'fail',
-    duration_ms: durationMs,
-    head_sha: gitBefore.head_sha,
-    head_short: gitBefore.head_short,
+    exit_code: exitCode, status: exitCode === 0 ? 'pass' : 'fail', duration_ms: durationMs,
+    head_sha: gitBefore.head_sha, head_short: gitBefore.head_short,
     dirty_at_run: gitBefore.dirty_count > 0 || gitAfter.dirty_count > 0,
-    mutated_during_run: mutatedDuringRun,
-    working_tree_fingerprint: fingerprint,
-    output_tail: summarizeOutputTail(stdout, stderr),
+    mutated_during_run: mutatedDuringRun, working_tree_fingerprint: fingerprint,
+    fingerprint_scope_version: FINGERPRINT_SCOPE_VERSION,
+    handover_scope_path: gitBefore.handover_scope_path ?? null, handover_scope_branch: gitBefore.branch,
+    non_handover_fingerprint: nonHandoverFp, output_tail: summarizeOutputTail(stdout, stderr),
   };
 
   const receiptFile = join(checksDir, `${id}.json`);
+  const serialized = `${JSON.stringify(receipt, null, 2)}\n`;
   assertScaffoldWriteDestination(absRoot, receiptFile, 'file');
-  writeFileSync(receiptFile, `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
-  writeFileSync(join(checksDir, 'latest.json'), `${JSON.stringify(receipt, null, 2)}\n`, 'utf8');
+  writeFileSync(receiptFile, serialized, 'utf8');
+  writeFileSync(join(checksDir, 'latest.json'), serialized, 'utf8');
 
-  return {
-    receipt,
-    receiptPath: relative(absRoot, receiptFile).replace(/\\/g, '/'),
-    stdout,
-    stderr,
-  };
+  return { receipt, receiptPath: toGitPath(relative(absRoot, receiptFile)), stdout, stderr };
+}
+
+const normalizeBranch = (branch: unknown): string | null => (typeof branch === 'string' && branch.trim() ? branch.trim() : null);
+
+export function evaluateCheckReceipt(receipt: CheckReceipt, currentGit: ObservedGitState): EvaluatedCheckReceipt {
+  const out = (freshness: EvaluatedCheckReceipt['freshness'], snapshot_status: SnapshotStatus, stale_reason: string | null): EvaluatedCheckReceipt =>
+    ({ ...receipt, freshness, snapshot_status, stale_reason });
+  if (!currentGit.is_git_repo || currentGit.identity_ok === false) return out('unknown', 'unknown', null);
+  const currentBranch = normalizeBranch(currentGit.branch);
+  const receiptBranch = normalizeBranch(receipt.branch);
+  const scopeBranch = receipt.handover_scope_branch === undefined ? receiptBranch : normalizeBranch(receipt.handover_scope_branch);
+  if (receiptBranch !== currentBranch || (receipt.fingerprint_scope_version === FINGERPRINT_SCOPE_VERSION && scopeBranch !== currentBranch)) {
+    return out('stale', 'branch_mismatch', `recorded on ${receiptBranch ?? 'detached HEAD'} while checkout is ${currentBranch ?? 'detached HEAD'}`);
+  }
+  if (receipt.mutated_during_run) return out('stale', 'mutated_during_run', 'working tree changed while check was running');
+  if (receipt.head_sha && currentGit.head_sha && receipt.head_sha !== currentGit.head_sha) {
+    return out('stale', 'head_moved', `HEAD moved from ${receipt.head_short ?? receipt.head_sha.slice(0, 7)} to ${currentGit.head_short ?? currentGit.head_sha.slice(0, 7)}`);
+  }
+  if (
+    currentGit.observation_ok === false ||
+    (receipt.fingerprint_scope_version !== undefined && receipt.fingerprint_scope_version !== FINGERPRINT_SCOPE_VERSION) ||
+    !receipt.working_tree_fingerprint || !currentGit.working_tree_fingerprint
+  ) return out('unknown', 'unknown', null);
+  if (receipt.working_tree_fingerprint === currentGit.working_tree_fingerprint) return out('fresh', 'unchanged', null);
+  if (
+    receipt.fingerprint_scope_version === FINGERPRINT_SCOPE_VERSION &&
+    receipt.non_handover_fingerprint && currentGit.non_handover_fingerprint &&
+    receipt.handover_scope_path && currentGit.handover_scope_path &&
+    receipt.handover_scope_path === currentGit.handover_scope_path && scopeBranch === currentBranch &&
+    receipt.non_handover_fingerprint === currentGit.non_handover_fingerprint
+  ) {
+    return out('stale', 'handover_only_changed', `differs only at handover path (${currentGit.handover_scope_path})`);
+  }
+  return out('stale', 'changed', 'Git-visible snapshot changed since run');
 }
 
 export function evaluateCheckReceipts(root: string, gitState?: ObservedGitState): EvaluatedCheckReceipt[] {
   const absRoot = resolve(root);
   const checksDir = join(absRoot, '.osc', 'state', 'checks');
-  if (!isContainedDirectory(absRoot, checksDir)) return [];
+  if (!isContained(absRoot, checksDir, 'dir')) return [];
 
   const currentGit = gitState ?? observeGitState(absRoot);
+  if (currentGit.identity_ok === false) return [];
+  const currentBranch = normalizeBranch(currentGit.branch);
   const receipts: CheckReceipt[] = [];
   for (const name of readdirSync(checksDir).sort()) {
     if (!name.endsWith('.json') || name === 'latest.json') continue;
     const full = join(checksDir, name);
-    if (!isContainedRegularFile(absRoot, full)) continue;
+    if (!isContained(absRoot, full, 'file')) continue;
     try {
       const parsed = JSON.parse(readFileSync(full, 'utf8')) as Partial<CheckReceipt>;
       if (parsed.schema !== CHECK_RECEIPT_SCHEMA || typeof parsed.command !== 'string') continue;
-      if (currentGit.is_git_repo && currentGit.branch && parsed.branch && parsed.branch !== currentGit.branch) continue;
+      if (currentGit.is_git_repo && normalizeBranch(parsed.branch) !== currentBranch) continue;
       receipts.push({
         ...(parsed as CheckReceipt),
         cwd: typeof parsed.cwd === 'string' && parsed.cwd ? parsed.cwd : '.',
-        replay_argv: Array.isArray(parsed.replay_argv) && parsed.replay_argv.every((v) => typeof v === 'string')
-          ? parsed.replay_argv
-          : null,
+        replay_argv: Array.isArray(parsed.replay_argv) && parsed.replay_argv.every((v) => typeof v === 'string') ? parsed.replay_argv : null,
       });
-    } catch {
-      continue;
-    }
+    } catch { continue; }
   }
 
   receipts.sort((a, b) => b.recorded_at.localeCompare(a.recorded_at));
-  return receipts.slice(0, 6).map((receipt) => {
-    if (!currentGit.is_git_repo) {
-      return { ...receipt, freshness: 'unknown', stale_reason: null };
-    }
-    if (receipt.mutated_during_run) {
-      return {
-        ...receipt,
-        freshness: 'stale',
-        stale_reason: 'working tree changed while check was running',
-      };
-    }
-    if (receipt.head_sha !== currentGit.head_sha) {
-      return {
-        ...receipt,
-        freshness: 'stale',
-        stale_reason: `HEAD moved from ${receipt.head_short ?? 'none'} to ${currentGit.head_short ?? 'none'}`,
-      };
-    }
-    if (!receipt.working_tree_fingerprint || !currentGit.working_tree_fingerprint) {
-      return { ...receipt, freshness: 'unknown', stale_reason: null };
-    }
-    if (receipt.working_tree_fingerprint !== currentGit.working_tree_fingerprint) {
-      return {
-        ...receipt,
-        freshness: 'stale',
-        stale_reason: 'working tree modified after check',
-      };
-    }
-    return { ...receipt, freshness: 'fresh', stale_reason: null };
-  });
+  return receipts.slice(0, 6).map((receipt) => evaluateCheckReceipt(receipt, currentGit));
 }

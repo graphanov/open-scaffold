@@ -83,8 +83,9 @@ export function handleMcpJsonRpcRequest(parsed: unknown, context: McpToolContext
         const name = requiredString(params, 'name');
         const toolArgs = params.arguments ?? {};
         const result = callMcpTool(name, toolArgs, context);
+        const compactText = name === 'get_handoff' && isRecord(toolArgs) && toolArgs.include_history === false;
         return successResponse(id, {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text: compactText ? JSON.stringify(result) : JSON.stringify(result, null, 2) }],
           structuredContent: result,
         });
       }

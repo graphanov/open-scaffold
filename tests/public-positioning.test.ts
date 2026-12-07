@@ -225,7 +225,11 @@ describe('public work-record positioning', () => {
     expect(proof).toContain('legacy example and should not be read as the current result');
     expect(proof).toContain('## Legacy result');
     expect(proof).not.toContain('## Current result');
-    expect(readme).toContain('deterministic human-facing reader-usability rubric');
+    expect(proof).toContain('1,400 synthetic filler events');
+    expect(proof).toContain('retired as a marketing claim in `v0.37.0`');
+    expect(readme).toContain('Retired token-efficiency claim');
+    expect(readme).toContain('1,400 synthetic filler events');
+    expect(readme).not.toContain('4.330033x fewer tokens');
     expect(proof).toContain('15,225 bytes');
     expect(proof).toContain('31,635');
     expect(proof).toContain('Legacy token and wall-clock reduction');
@@ -233,10 +237,16 @@ describe('public work-record positioning', () => {
     expect(proof).toContain('Open Scaffold core retired live mode for `osc bench suite`');
     expect(proof).not.toContain('osc bench suite --mode live');
     expect(readme).toContain('docs/PROOF_HARNESS.md');
-    expect(readme).toContain('4.330033x fewer tokens');
     expect(readme).toContain('docs/STABILITY.md');
     expect(faq).toContain('token/cost savings require receipts');
     expect(faq).toContain('examples/proof/codex-token-efficient-resume/manifest.json');
+    expect(faq).toContain('1,400 filler events');
+    expect(read('examples/proof/codex-token-efficient-resume/README.md')).toContain('retired as a public token-efficiency claim');
+    expect(read('REPRODUCE.md')).toContain('Archived synthetic-fixture measurement');
+    expect(read('REPRODUCE.md')).not.toContain('headline token-efficiency result');
+    expect(proof).not.toContain('current headline fixture');
+    expect(stability).toContain('Pinned 24-file legacy freeze manifest');
+    expect(stability).toContain('9,221');
   });
 
   it('keeps public readiness and package metadata bounded to pre-1.0 evidence-backed claims', () => {
