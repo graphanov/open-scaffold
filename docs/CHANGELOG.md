@@ -4,9 +4,9 @@ This is a curated human-readable changelog. It compresses the detailed `MISSION.
 
 For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
 
-## v0.36.0 — Clean `.osc/` Two-Gear shift handover and observed proof (candidate)
+## v0.36.0 — Clean `.osc/` Two-Gear shift handover and observed proof
 
-Status: prepared release candidate in source; npm publication and GitHub Release `v0.36.0` remain pending explicit owner publication gates (observed live npm `latest` remains `0.35.1` until published).
+Status: published to [npm as `open-scaffold@0.36.0`](https://www.npmjs.com/package/open-scaffold/v/0.36.0), with `latest` pointing to `0.36.0`, and [GitHub Release `v0.36.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.36.0) from merged commit `3eb9e3fd5aadf4330f43be696811052f585c8971` (PR #334; [trusted publishing run 47720635971](https://github.com/graphanov/open-scaffold/actions/runs/47720635971), transparency log `4285126405`).
 
 Highlights:
 
