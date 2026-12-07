@@ -52,7 +52,8 @@ const cleanupBaselineLoc = 20_890;
 // 312: partial-close diagnostic error, missing-stamp detection notice on ordinary retry, and idempotent --recover-mission recovery route (+58 readable maintained lines, no new file).
 // 215: v0.36.0 clean 3-file .osc/ init (interactive/idempotent), branch-aware Gear 1 shift handovers, deterministic osc check -- <cmd> stale-aware proof receipts, and MCP get_shift while retaining deprecated legacy surfaces for backward compatibility (+966 readable maintained lines, +1 file: src/shift.ts; legacy removal scheduled for 0.37/0.40).
 // 215 Codex review hardening: recursive untracked file content+mode fingerprinting against git worktree root (--untracked-files=all --ignore-submodules=none -z), fail-closed oversized/errored git observation + binary-aware diffs + recursive dirty submodule fingerprinting + mid-run mutation detection, Gear 1 shift precedence over backlog-only plans, clean-notebook validateScaffold support, strict symlink containment across shift/context/check reads, collision-safe branch shift slug hashing & exclusive non-overwriting shift archives, pre-fingerprint .osc/.gitignore creation, dry-run instruction path checks, caller-subdirectory cwd preservation & caller-relative stale-check reruns, lossless safe replay_argv, and legacy init --dry-run / mixed-flag validation (+282 readable maintained lines, no new file).
-const cleanupTargetLoc = 18_361;
+// 216: v0.37.0 non-breaking hardening — single-pass dual-fingerprint osc check (exact v1 compat + in-memory v2 non-handover digest, SHA-1/SHA-256 HEAD, show-ref --exists unborn/orphan detection, aggregate 8s/32 MiB budget, strict branch identity, failed-read mid-run guard), non-destructive span-patching osc handover with reader heading precedence, lossless .osc/context.md constraints + recency + 600-char compact policy, opt-in compact MCP get_handoff, and schema-safe off-branch get_shift (+389 founder-approved temporary ceiling ahead of v0.40.0 cleanup; no new file).
+const cleanupTargetLoc = 18_750;
 const cleanupTargetFiles = 43;
 
 interface MaintainedSourceFile {
@@ -95,7 +96,7 @@ describe('framework cleanup maintained-source metric', () => {
     expect(files.map((file) => file.path)).toContain('src/cli.ts');
     expect(files.map((file) => file.path)).toContain('packages/runtime-omx/src/index.ts');
     expect(files.every((file) => maintainedRoots.some((root) => file.path === root || file.path.startsWith(`${root}/`)))).toBe(true);
-    expect(cleanupTargetLoc).toBe(18_361);
+    expect(cleanupTargetLoc).toBe(18_750);
     expect(totalLoc).toBeLessThanOrEqual(cleanupTargetLoc);
     expect(totalLoc).toBeLessThanOrEqual(cleanupBaselineLoc);
     expect(files.length).toBeLessThanOrEqual(cleanupTargetFiles);

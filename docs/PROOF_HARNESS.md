@@ -94,9 +94,11 @@ replication, multi-agent coordination, and the proposed judge ladder. Plan 163's
 larger original acceptance criteria remain incomplete and the plan is blocked.
 
 The sections below describe the checked-in `osc prove` fixture surface. The
-current headline fixture is the Codex 2x cold-resume comparison. The older
-`scaffold-vs-naked-codex` evolution-controller fixture is retained later as a
-legacy example and should not be read as the current result.
+archived synthetic Codex 2x cold-resume fixture (`codex-token-efficient-resume`,
+retired as a marketing claim in `v0.37.0` because its generator injects 1,400
+synthetic filler events and bypasses `compileResume`) is kept for historical
+auditability. The older `scaffold-vs-naked-codex` evolution-controller fixture
+is retained later as a legacy example and should not be read as the current result.
 
 `osc prove` is Open Scaffold's answer to a hard question: *is the scaffold actually better than a naked agent run, or are we just telling ourselves a nice story?* Bounded fixture proof only: every result is tied to the supplied receipts and caveats.
 
@@ -149,10 +151,7 @@ also record measurement provenance: usage originated from original live
 meta receipts captured during those live invocations. The raw event logs are
 left uncommitted as local runtime residue.
 
-Boundary: this proves a compact Open Scaffold resume packet can be more than 2x
-token-efficient for this cold-resume decision while preserving quality. It does
-not prove universal cost savings, broad workload dominance, model improvement,
-or production readiness.
+Boundary (retired as a marketing claim in `v0.37.0`): `generate-fixture.mjs` constructs this comparison by inserting 1,400 synthetic filler events, hardcoding the expected answer shape in instructions, and bypassing `compileResume`. In `v0.37.0`, Open Scaffold retired the `4.330033x` ratio as a marketing efficiency claim while keeping the original committed receipts and `osc prove compare` reproduction intact for transparent historical audit. It does not prove universal cost savings, broad workload dominance, model improvement, or production readiness.
 
 The quality score is still deterministic. The improvement is that the criteria
 now target what a human reader needs from the answer: readability, comprehension,
@@ -314,7 +313,7 @@ Core bench suites write `.osc/bench/<suite-id>/aggregate.json` and `.osc/bench/<
 
 | Claim | Status | Notes |
 |---|---|---|
-| Codex cold-resume 2x token-efficiency fixture passes `osc prove compare` | demonstrated | `examples/proof/codex-token-efficient-resume/`; median reported total tokens 137,327 vs 31,715, ratio 4.330033x, quality tied 6/6 on a deterministic human-facing reader-usability rubric |
+| Codex cold-resume 2x token-efficiency fixture passes `osc prove compare` | retired_as_claim (archived) | `examples/proof/codex-token-efficient-resume/`; original committed receipts report 137,327 vs 31,715 tokens (4.330033x) and 6/6 on a deterministic human-facing reader-usability rubric, but `generate-fixture.mjs` inserts 1,400 synthetic filler events, hardcodes the answer shape, and bypasses `compileResume` — retired from marketing claims in `v0.37.0` while preserved for audit |
 | Codex cold-resume evidence-battery required rows | demonstrated | required rows are `codex-2x-cold-resume-replicates` and `cold-resume-packet-contract`; either missing/not-demonstrated row makes `boundedProof=false` |
 | Codex fixture human-reviewer replication | not_demonstrated | explicitly disclosure-only; see `examples/proof/codex-token-efficient-resume/evidence/human-reviewer-replication-boundary.md` |
 | Codex fixture controlled ablations | mixed_not_proven | explicitly disclosure-only; no minimal-checklist/packet-only/alternate-packet ablation is claimed by the current fixture |

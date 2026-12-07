@@ -809,4 +809,235 @@ describe('MCP read output contracts at the serialized JSON-RPC boundary', () => 
       }
     });
   });
+
+  it('supports opt-in compact get_handoff (<= 6000 UTF-8 bytes) while preserving full default/true responses and rejecting invalid types', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osc-mcp-compact-'));
+    try {
+      execFileSync('git', ['init', '-b', 'feat/mr-review'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+      writeFileSync(join(dir, 'MISSION.md'), '# Mission\n\nEnterprise repo mission.\n', 'utf8');
+      mkdirSync(join(dir, '.osc/plans/done'), { recursive: true });
+      mkdirSync(join(dir, '.osc/releases'), { recursive: true });
+      for (let i = 1; i <= 186; i += 1) {
+        const slug = `${String(i).padStart(3, '0')}-slice-record`;
+        writeFileSync(join(dir, `.osc/plans/done/${slug}.md`), `# Plan: ${slug}\n\n## Status\n\ndone\n`, 'utf8');
+      }
+      for (let i = 1; i <= 159; i += 1) {
+        writeFileSync(join(dir, `.osc/releases/2026-12-07-${String(i).padStart(3, '0')}-slice.md`), '# Evidence\n', 'utf8');
+      }
+      execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'seed 186/159'], { cwd: dir, stdio: 'ignore' });
+
+      const ctx = { root: dir, allowWrite: false };
+      // Invalid include_history types -> -32602
+      for (const bad of ['false', 1, null, []]) {
+        expect(serializedRpc(ctx, 'tools/call', { name: 'get_handoff', arguments: { include_history: bad } })).toMatchObject({ error: { code: -32602 } });
+      }
+
+      // Default (omitted) and explicit true preserve full >5 history and pretty-printed content[0].text
+      for (const args of [{ max_chars: 600 }, { max_chars: 600, include_history: true }]) {
+        const raw = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: args } }), ctx) as { result: { content: Array<{ text: string }>; structuredContent: { summary: { work_done: { done_slices: string[]; evidence: string[] } } } } };
+        expect(raw.result.content[0].text).toContain('\n  ');
+        expect(JSON.parse(raw.result.content[0].text)).toEqual(raw.result.structuredContent);
+        expect(raw.result.structuredContent.summary.work_done.done_slices).toHaveLength(186);
+        expect(raw.result.structuredContent.summary.work_done.evidence).toHaveLength(159);
+      }
+
+      // Compact include_history:false on 186/159 scale fixture -> <= 6000 UTF-8 bytes
+      const compactBare = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { max_chars: 600, include_history: false } } }), ctx) as { result: { content: Array<{ text: string }>; structuredContent: { summary: { work_done: { done_slices: string[]; evidence: string[]; done_slices_total: number; evidence_total: number; history_truncated: boolean } } } } };
+      expect(Buffer.byteLength(JSON.stringify(compactBare), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(compactBare.result.content[0].text).not.toContain('\n  ');
+      expect(JSON.parse(compactBare.result.content[0].text)).toEqual(compactBare.result.structuredContent);
+      expect(compactBare.result.structuredContent.summary.work_done).toMatchObject({
+        done_slices: ['182-slice-record', '183-slice-record', '184-slice-record', '185-slice-record', '186-slice-record'],
+        done_slices_total: 186,
+        evidence_total: 159,
+        history_truncated: true,
+      });
+
+      // Populated 2A-style fixture (shift + active check receipt with verbose output_tail) -> STILL <= 6000 UTF-8 bytes, omits output_tail only on compact call
+      mkdirSync(join(dir, '.osc/shifts'), { recursive: true });
+      writeFileSync(join(dir, '.osc/handover.md'), '# Shift\n\n## State\n\nSlice ready for MR review\n\n## Next Step\n\nAwait MR approval\n', 'utf8');
+      execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add handover'], { cwd: dir, stdio: 'ignore' });
+      execFileSync(join(repoRoot, 'node_modules/.bin/tsx'), [join(repoRoot, 'src/cli.ts'), 'check', '--', 'node', '-e', 'console.log("verbose-tail-".repeat(40))'], { cwd: dir, stdio: 'ignore' });
+
+      const fullPop = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { max_chars: 600, include_history: true } } }), ctx) as { result: { structuredContent: { summary: { observed_checks: Array<{ output_tail?: string }> } } } };
+      expect(fullPop.result.structuredContent.summary.observed_checks[0]?.output_tail).toContain('verbose-tail-');
+
+      const compactPop = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { max_chars: 600, include_history: false } } }), ctx) as { result: { content: Array<{ text: string }>; structuredContent: { summary: { observed_checks: Array<Record<string, unknown>> } } } };
+      expect(Buffer.byteLength(JSON.stringify(compactPop), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(compactPop.result.structuredContent.summary.observed_checks[0]).not.toHaveProperty('output_tail');
+      expect(JSON.parse(compactPop.result.content[0].text)).toEqual(compactPop.result.structuredContent);
+
+      // Flag by itself ({ include_history: false } WITHOUT max_chars) must ALSO stay <= 6000 UTF-8 bytes
+      const compactFlagOnly = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { include_history: false } } }), ctx) as { result: { content: Array<{ text: string }>; structuredContent: Record<string, unknown> } };
+      expect(Buffer.byteLength(JSON.stringify(compactFlagOnly), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(JSON.parse(compactFlagOnly.result.content[0].text)).toEqual(compactFlagOnly.result.structuredContent);
+
+      // Populated overflow fixture (186 done + 159 evidence + 1 check + 2x197-char decisions + 2x197-char dead ends) -> STILL <= 6000 UTF-8 bytes while preserving totals and shift path
+      const longItem = (label: string) => `${label}: ${'x'.repeat(197 - label.length - 2)}`;
+      writeFileSync(
+        join(dir, '.osc/handover.md'),
+        [
+          '# Shift', '', '## State', '', 'Slice ready for MR review with detailed state notes', '',
+          '## Decisions', '', `- ${longItem('decision-1')}`, `- ${longItem('decision-2')}`, '',
+          '## Dead Ends', '', `- ${longItem('deadend-1')}`, `- ${longItem('deadend-2')}`, '',
+          '## Next Step', '', 'Await MR approval and merge candidate release', '',
+        ].join('\n'),
+        'utf8',
+      );
+      const compactHeavy = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { include_history: false } } }), ctx) as {
+        result: {
+          content: Array<{ text: string }>;
+          structuredContent: { summary: { work_done: { done_slices_total: number; evidence_total: number; history_truncated: boolean }; shift_handover?: { path: string } } };
+        };
+      };
+      expect(Buffer.byteLength(JSON.stringify(compactHeavy), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(JSON.parse(compactHeavy.result.content[0].text)).toEqual(compactHeavy.result.structuredContent);
+      expect(compactHeavy.result.structuredContent.summary.work_done).toMatchObject({
+        done_slices_total: 186,
+        evidence_total: 159,
+        history_truncated: true,
+      });
+      expect(compactHeavy.result.structuredContent.summary.shift_handover?.path).toBe('.osc/handover.md');
+
+      // Adding 5 long multi-byte UTF-8 modified dirty paths to the populated 186/159 fixture must STILL stay <= 6000 UTF-8 bytes
+      for (let i = 1; i <= 5; i += 1) {
+        const utf8File = `src-utf8-${i}-${'日本語ファイル名テストデータ確認用'.repeat(2)}.txt`;
+        writeFileSync(join(dir, utf8File), `v1-${i}\n`, 'utf8');
+      }
+      execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add utf8 files'], { cwd: dir, stdio: 'ignore' });
+      for (let i = 1; i <= 5; i += 1) {
+        const utf8File = `src-utf8-${i}-${'日本語ファイル名テストデータ確認用'.repeat(2)}.txt`;
+        writeFileSync(join(dir, utf8File), `v2-modified-${i}\n`, 'utf8');
+      }
+      const compactUtf8Dirty = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { include_history: false } } }), ctx) as {
+        result: {
+          content: Array<{ text: string }>;
+          structuredContent: { summary: { work_done: { done_slices_total: number; evidence_total: number; history_truncated: boolean }; shift_handover?: { path: string } } };
+        };
+      };
+      expect(Buffer.byteLength(JSON.stringify(compactUtf8Dirty), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(JSON.parse(compactUtf8Dirty.result.content[0].text)).toEqual(compactUtf8Dirty.result.structuredContent);
+      expect(compactUtf8Dirty.result.structuredContent.summary.work_done).toMatchObject({
+        done_slices_total: 186,
+        evidence_total: 159,
+        history_truncated: true,
+      });
+      expect(compactUtf8Dirty.result.structuredContent.summary.shift_handover?.path).toBe('.osc/handover.md');
+
+      // Adding a valid ~804-byte, 4-component UTF-8 branch name on top of the 186/159 + 5 UTF-8 dirty paths fixture STILL stays <= 6000 UTF-8 bytes
+      const seg = '日本語ブランチ名テスト確認用データ処理検証計画進行中'.repeat(2); // 150 UTF-8 bytes
+      const hugeUtf8Branch = `feat/${seg}/${seg}/${seg}/${seg}`;
+      expect(Buffer.byteLength(hugeUtf8Branch, 'utf8')).toBeGreaterThan(600);
+      execFileSync('git', ['checkout', '-b', hugeUtf8Branch], { cwd: dir, stdio: 'ignore' });
+      const compactHugeBranch = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: { include_history: false } } }), ctx) as {
+        result: {
+          content: Array<{ text: string }>;
+          structuredContent: { summary: { work_done: { done_slices_total: number; evidence_total: number; history_truncated: boolean }; shift_handover?: { path: string } } };
+        };
+      };
+      expect(Buffer.byteLength(JSON.stringify(compactHugeBranch), 'utf8')).toBeLessThanOrEqual(6000);
+      expect(JSON.parse(compactHugeBranch.result.content[0].text)).toEqual(compactHugeBranch.result.structuredContent);
+      expect(compactHugeBranch.result.structuredContent.summary.work_done).toMatchObject({
+        done_slices_total: 186,
+        evidence_total: 159,
+        history_truncated: true,
+      });
+      expect(compactHugeBranch.result.structuredContent.summary.shift_handover?.path).toBe('.osc/handover.md');
+
+      // Real repository tree (with full real-length 186+ done slugs, 159+ evidence paths, and active plan) stays <= 6000 UTF-8 bytes
+      for (const realArgs of [{ include_history: false }, { max_chars: 600, include_history: false }]) {
+        const realCompact = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_handoff', arguments: realArgs } }), { root: repoRoot, allowWrite: false }) as { result: { content: Array<{ text: string }>; structuredContent: Record<string, unknown> } };
+        expect(Buffer.byteLength(JSON.stringify(realCompact), 'utf8')).toBeLessThanOrEqual(6000);
+        expect(JSON.parse(realCompact.result.content[0].text)).toEqual(realCompact.result.structuredContent);
+      }
+
+      // Unrelated tools keep pretty-printed content[0].text
+      const statusRaw = handleMcpJsonRpcLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_status', arguments: {} } }), ctx) as { result: { content: Array<{ text: string }> } };
+      expect(statusRaw.result.content[0].text).toContain('\n  ');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves v0.36.0 closed 3-key get_shift schema and isolates off-branch, detached, and non-git check receipts', () => {
+    const pinnedV036Schema: ContractSchema = {
+      type: 'object',
+      additionalProperties: false,
+      required: ['shift', 'observed_git', 'observed_checks'],
+      properties: {
+        shift: { type: 'object' },
+        observed_git: { type: 'object' },
+        observed_checks: { type: 'array' },
+      },
+    };
+    const dir = mkdtempSync(join(tmpdir(), 'osc-mcp-shift-matrix-'));
+    const nonGit = mkdtempSync(join(tmpdir(), 'osc-mcp-nongit-'));
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+      mkdirSync(join(dir, '.osc/shifts'), { recursive: true });
+      writeFileSync(join(dir, '.osc/handover.md'), '# Shift\n\n## State\n\nMain default note\n', 'utf8');
+      writeFileSync(join(dir, '.osc/.gitignore'), 'state/\n', 'utf8');
+      execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+
+      // Seed distinct branch B note via CLI so slug hash matches resolveShiftTarget exactly
+      execFileSync(join(repoRoot, 'node_modules/.bin/tsx'), [join(repoRoot, 'src/cli.ts'), 'handover', '--branch', 'feat/other-shift', '--state', 'Branch B distinct state'], { cwd: dir, stdio: 'ignore' });
+      execFileSync('git', ['checkout', '-b', 'feat/mr-review'], { cwd: dir, stdio: 'ignore' });
+      execFileSync(join(repoRoot, 'node_modules/.bin/tsx'), [join(repoRoot, 'src/cli.ts'), 'check', '--', 'node', '-e', 'console.log("branch-a-check")'], { cwd: dir, stdio: 'ignore' });
+
+      const ctx = { root: dir, allowWrite: false };
+      // 1. Omitted branch on feat/mr-review (fallback note + on-branch checks)
+      const onBranch = serializedToolReply(ctx, 'get_shift', {}) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, onBranch)).toEqual([]);
+      expect(onBranch.shift).toMatchObject({ requested_branch: null, observed_branch: 'feat/mr-review', note_source: 'default_fallback', checks_scope: 'checked_out_branch', checks_note: null });
+      expect(onBranch.observed_checks).toHaveLength(1);
+
+      // 2. Off-branch request for feat/other-shift (distinct branch_file + ZERO leaked checks)
+      const offBranchDistinct = serializedToolReply(ctx, 'get_shift', { branch: 'feat/other-shift' }) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, offBranchDistinct)).toEqual([]);
+      expect(offBranchDistinct.shift).toMatchObject({ requested_branch: 'feat/other-shift', observed_branch: 'feat/mr-review', note_source: 'branch_file', checks_scope: 'unavailable_off_branch' });
+      expect(offBranchDistinct.observed_checks).toEqual([]);
+
+      // 3. Off-branch request for missing branch note -> default_fallback + ZERO leaked checks
+      const offBranchMissing = serializedToolReply(ctx, 'get_shift', { branch: 'feat/no-note' }) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, offBranchMissing)).toEqual([]);
+      expect(offBranchMissing.shift).toMatchObject({ requested_branch: 'feat/no-note', observed_branch: 'feat/mr-review', note_source: 'default_fallback', checks_scope: 'unavailable_off_branch' });
+      expect(offBranchMissing.observed_checks).toEqual([]);
+
+      // 4. Default branch (main) direct read
+      execFileSync('git', ['checkout', 'main'], { cwd: dir, stdio: 'ignore' });
+      const onMain = serializedToolReply(ctx, 'get_shift', {}) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, onMain)).toEqual([]);
+      expect(onMain.shift).toMatchObject({ requested_branch: null, observed_branch: 'main', note_source: 'default_direct', checks_scope: 'checked_out_branch' });
+      expect(onMain.observed_checks).toEqual([]);
+
+      // 5. Detached HEAD with omitted branch (no named-branch leak!) and explicit branch (unavailable_off_branch)
+      execFileSync('git', ['checkout', '--detach', 'feat/mr-review'], { cwd: dir, stdio: 'ignore' });
+      const detachedOmitted = serializedToolReply(ctx, 'get_shift', {}) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, detachedOmitted)).toEqual([]);
+      expect(detachedOmitted.shift).toMatchObject({ requested_branch: null, observed_branch: null, note_source: 'default_direct', checks_scope: 'detached_head' });
+      expect(detachedOmitted.observed_checks).toEqual([]);
+      const detachedExplicit = serializedToolReply(ctx, 'get_shift', { branch: 'feat/mr-review' }) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(detachedExplicit.shift).toMatchObject({ requested_branch: 'feat/mr-review', observed_branch: null, checks_scope: 'unavailable_off_branch' });
+      expect(detachedExplicit.observed_checks).toEqual([]);
+
+      // 6. Non-git directory -> no_git, empty checks
+      mkdirSync(join(nonGit, '.osc'), { recursive: true });
+      writeFileSync(join(nonGit, '.osc/handover.md'), '# Shift\n\n## State\n\nOffline note\n', 'utf8');
+      const nonGitRes = serializedToolReply({ root: nonGit, allowWrite: false }, 'get_shift', {}) as { shift: Record<string, unknown>; observed_checks: unknown[] };
+      expect(outputContractErrors(pinnedV036Schema, nonGitRes)).toEqual([]);
+      expect(nonGitRes.shift).toMatchObject({ requested_branch: null, observed_branch: null, note_source: 'default_direct', checks_scope: 'no_git' });
+      expect(nonGitRes.observed_checks).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(nonGit, { recursive: true, force: true });
+    }
+  });
 });

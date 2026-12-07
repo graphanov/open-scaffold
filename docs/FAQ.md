@@ -18,7 +18,7 @@ Questions that did not fit in the main README but are still worth answering.
 
 ### Does this reduce token usage / cost?
 
-> Not globally proven. Plans may reduce context-stuffing and blind retries, but token/cost savings require receipts. Treat cost reduction as a workflow-control hypothesis to measure in your own repo. For repeated-attempt loops, start with the diagnostic/experimental `osc evolve analyze <loop-dir> --efficiency` report; if token/cost telemetry is missing, the report must say missing rather than guessing. For bounded naked-Codex comparisons with source-labeled receipts, inspect `osc prove compare examples/proof/codex-token-efficient-resume/manifest.json --format markdown` (4.330033x median reported total-token reduction for one cold-resume decision) and `osc prove compare examples/proof/scaffold-vs-naked-codex/manifest.json --format markdown` (older compact evolution-controller fixture).
+> Not globally proven. Plans may reduce context-stuffing and blind retries, but token/cost savings require receipts. Treat cost reduction as a workflow-control hypothesis to measure in your own repo. The earlier `4.33x` token-efficiency claim from `examples/proof/codex-token-efficient-resume/manifest.json` was retired in `v0.37.0` because that synthetic fixture injects 1,400 filler events, embeds the expected answer shape in instructions, and bypasses `compileResume`; its committed receipts (and the older `examples/proof/scaffold-vs-naked-codex/manifest.json` fixture) remain archived for transparent audit via `osc prove compare`.
 
 ### Will my agent actually follow the protocol, or will it just ignore the files?
 

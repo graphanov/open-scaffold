@@ -259,6 +259,7 @@ describe('npm package payload', () => {
       const userSkillDir = mkdtempSync(join(tmpdir(), 'open-scaffold-user-skill-'));
       try {
         const expectedSkill = readFileSync(join(repoRoot, 'SKILL.md'), 'utf8');
+        const packedVersion = (JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as { version: string }).version;
         expect(existsSync(join(packageDir, 'SKILL.md'))).toBe(true);
 
         execFileSync('node', [
@@ -278,6 +279,9 @@ describe('npm package payload', () => {
         const repoInstalledSkill = readFileSync(join(cleanTarget, '.agents/skills/open-scaffold/SKILL.md'), 'utf8');
         expect(repoInstalledSkill).toBe(expectedSkill);
         expect(repoInstalledSkill).toContain('name: oscd');
+        expect(repoInstalledSkill).toContain(`open-scaffold@${packedVersion}`);
+        expect(repoInstalledSkill).not.toMatch(/github\.com/i);
+        expect(repoInstalledSkill).not.toMatch(/0\.37\.x/);
 
         execFileSync('node', [
           join(packageDir, 'dist/cli.js'),
@@ -295,7 +299,10 @@ describe('npm package payload', () => {
           cwd: cleanTarget,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
-        expect(readFileSync(join(userSkillDir, 'open-scaffold/SKILL.md'), 'utf8')).toBe(expectedSkill);
+        const userInstalledSkill = readFileSync(join(userSkillDir, 'open-scaffold/SKILL.md'), 'utf8');
+        expect(userInstalledSkill).toBe(expectedSkill);
+        expect(userInstalledSkill).not.toMatch(/github\.com/i);
+        expect(userInstalledSkill).toContain(`open-scaffold@${packedVersion}`);
       } finally {
         rmSync(cleanTarget, { recursive: true, force: true });
         rmSync(userSkillDir, { recursive: true, force: true });
