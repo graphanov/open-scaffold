@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { initializeCleanScaffold, previewCleanInit } from '../src/init.js';
+import { callMcpTool } from '../src/mcp-tools.js';
 import { packageVersion } from '../src/version.js';
 
 const repoRoot = resolve(import.meta.dirname, '..');
@@ -50,6 +51,15 @@ describe('clean 0.36.0 osc init (#325)', () => {
     expect(existsSync(join(target, 'CLAUDE.md'))).toBe(false);
     expect(existsSync(join(target, 'verify.sh'))).toBe(false);
     expect(existsSync(join(target, 'docs'))).toBe(false);
+
+    // osc verify and MCP get_status must report healthy immediately on a clean 3-file .osc/ notebook.
+    const verifyRes = spawnSync(tsx, [cli, 'verify'], { cwd: target, encoding: 'utf8' });
+    expect(verifyRes.status, verifyRes.stderr).toBe(0);
+    const mcpStatus = callMcpTool('get_status', {}, { root: target, allowWrite: false }) as {
+      verify: { ok: boolean; failures: unknown[] };
+    };
+    expect(mcpStatus.verify.ok).toBe(true);
+    expect(mcpStatus.verify.failures).toEqual([]);
   });
 
   it('appends a delimited managed block without clobbering existing rules and is idempotent', () => {

@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative, resolve } from 'node:path';
 import { buildAmbientTrustReport, type AmbientTrustReport } from './capture.js';
 import { redactPacketText } from './handoff.js';
 import { loadAcceptedImprovements, readFeedback } from './feedback.js';
@@ -18,6 +18,8 @@ export interface ResumeOptions {
   ambientSession?: string;
   /** Invocation supplied by the caller; programmatic/MCP callers default to osc. */
   commandPrefix?: string;
+  /** Caller working directory (defaults to scaffold root) for relative rerun suggestions. */
+  callerCwd?: string;
 }
 
 export interface ResumeAcceptanceCriterion {
@@ -375,6 +377,7 @@ function deriveNextAction(input: {
   verificationSteps: string[];
   evidencePath: string | null;
   commandPrefix: string;
+  callerRelCwd: string;
   shiftHandover: ShiftHandoverState;
   observedChecks: EvaluatedCheckReceipt[];
 }): NextAction {
@@ -445,7 +448,9 @@ function deriveNextAction(input: {
       const rerun = canReplay
         ? (() => {
           const checkCmd = `${command} check -- ${stale.replay_argv!.map(quoteArg).join(' ')}`;
-          return stale.cwd && stale.cwd !== '.' ? `(cd ${quoteArg(stale.cwd)} && ${checkCmd})` : checkCmd;
+          const targetRel = stale.cwd || '.';
+          const cdRel = posix.relative(posix.resolve('/', input.callerRelCwd || '.'), posix.resolve('/', targetRel));
+          return cdRel && cdRel !== '.' ? `(cd ${quoteArg(cdRel)} && ${checkCmd})` : checkCmd;
         })()
         : `${command} check -- <test-command>`;
       return nextAction(
@@ -708,6 +713,13 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
     const slug = path.match(/^\.osc\/releases\/\d{4}-\d{2}-\d{2}-(.+)\.md$/)?.[1];
     return picked !== null && slug === picked.slug;
   }).at(-1) ?? null;
+  const callerRelCwd = (() => {
+    if (!options.callerCwd) return '.';
+    const realRoot = (() => { try { return realpathSync(resolve(root)); } catch { return resolve(root); } })();
+    const realCaller = (() => { try { return realpathSync(resolve(options.callerCwd)); } catch { return resolve(options.callerCwd); } })();
+    const rel = relative(realRoot, realCaller).replace(/\\/g, '/');
+    return !rel || rel === '.' || rel.startsWith('..') || /^[A-Za-z]:/.test(rel) ? '.' : rel;
+  })();
   const next = deriveNextAction({
     scaffoldPresent,
     missionDefined: scaffold.mission.defined,
@@ -718,6 +730,7 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
     verificationSteps,
     evidencePath: planEvidence ? redactPacketText(planEvidence, 220) : null,
     commandPrefix: options.commandPrefix ?? 'osc',
+    callerRelCwd,
     shiftHandover,
     observedChecks,
   });

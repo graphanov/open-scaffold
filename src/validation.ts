@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { inspectScaffold, normalizeSectionHeading, parseMarkdownSections, PLAN_STAGES } from './scaffold.js';
 
@@ -92,25 +92,42 @@ function evidenceReceiptFiles(root: string): string[] {
 
 const APPROVAL_VALUES = new Set(['approved', 'weak_approved', 'rejected', 'blocked']);
 
+function isCleanOscNotebook(root: string): boolean {
+  try {
+    if (existsSync(join(root, 'MISSION.md'))) return false;
+    const oscDir = join(root, '.osc');
+    if (!existsSync(oscDir) || !lstatSync(oscDir).isDirectory()) return false;
+    const contextPath = join(oscDir, 'context.md');
+    const handoverPath = join(oscDir, 'handover.md');
+    return (existsSync(contextPath) && lstatSync(contextPath).isFile())
+      || (existsSync(handoverPath) && lstatSync(handoverPath).isFile());
+  } catch {
+    return false;
+  }
+}
+
 export function validateScaffold(root = process.cwd(), options: ValidationOptions = {}): ValidationResult {
   const state = inspectScaffold(root);
   const failures: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const staleDays = options.staleDays ?? DEFAULT_STALE_DAYS;
+  const cleanNotebook = isCleanOscNotebook(root);
 
   if (!state.mission.defined) {
     failures.push({ level: 'fail', code: 'mission.undefined', message: state.mission.reason ?? 'MISSION.md is not defined', path: relative(root, state.mission.path) });
   }
 
   const planCount = Object.values(state.plans).flat().length;
-  if (planCount === 0) {
+  if (planCount === 0 && !cleanNotebook) {
     failures.push({ level: 'fail', code: 'plans.missing', message: 'No plan files found under .osc/plans/' });
   }
 
   const releasesDir = join(root, '.osc', 'releases');
   const releasesReadme = join(releasesDir, 'README.md');
   if (!existsSync(releasesDir)) {
-    failures.push({ level: 'fail', code: 'releases.dir_missing', message: '.osc/releases/ directory is missing' });
+    if (!cleanNotebook) {
+      failures.push({ level: 'fail', code: 'releases.dir_missing', message: '.osc/releases/ directory is missing' });
+    }
   } else if (!existsSync(releasesReadme)) {
     warnings.push({ level: 'warn', code: 'releases.readme_missing', message: '.osc/releases/README.md is missing', path: relative(root, releasesReadme) });
   }

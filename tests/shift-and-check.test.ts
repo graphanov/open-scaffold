@@ -290,6 +290,19 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     expect(resumed.summary.next_commands[0]).toBe(`(cd 'sub dir' && osc check -- node -e '${longScript}')`);
     expect(resumed.summary.next_commands[0]).not.toContain('…');
 
+    // Invoking handoff from the same subdirectory must omit redundant `cd 'sub dir'`, and root checks from subdir must `cd ..`.
+    const fromSubdir = compileResume(pkgDir, { callerCwd: spacedSubdir });
+    expect(fromSubdir.summary.next_commands[0]).toBe(`osc check -- node -e '${longScript}'`);
+
+    const rootCheck = spawnSync(tsx, [cli, 'check', '--', 'node', '-e', 'console.log("root-check")'], {
+      cwd: pkgDir,
+      encoding: 'utf8',
+    });
+    expect(rootCheck.status, rootCheck.stderr).toBe(0);
+    writeFileSync(untrackedInPkg, 'export const v = 25;\n', 'utf8');
+    const rootFromSubdir = compileResume(pkgDir, { callerCwd: spacedSubdir });
+    expect(rootFromSubdir.summary.next_commands[0]).toBe(`(cd .. && osc check -- node -e 'console.log("root-check")')`);
+
     // Absolute executable path (redacted for packet safety) must not produce a corrupted "[local-path omitted]" rerun.
     const absRun = spawnSync(tsx, [cli, 'check', '--', process.execPath, '-e', 'console.log(2)'], {
       cwd: pkgDir,
