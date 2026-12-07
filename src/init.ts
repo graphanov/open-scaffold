@@ -104,7 +104,7 @@ function normalizeKnownSystemAlias(path: string): string {
     if (target !== alias && !target.startsWith(`${alias}${sep}`)) continue;
     const aliasStats = lstatIfPresent(alias);
     if (!aliasStats?.isSymbolicLink()) return target;
-    const realAlias = realpathSync(alias);
+    const realAlias = realpathSync.native(alias);
     if (realAlias !== expectedReal) return target;
     const suffix = relativePath(alias, target);
     return suffix ? join(realAlias, suffix) : realAlias;

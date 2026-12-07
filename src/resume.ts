@@ -134,7 +134,7 @@ const isRegularEntry = (path: string, kind: 'file' | 'dir'): boolean => {
 
 const tryRealpath = (path: string): string => {
   try {
-    return realpathSync(resolve(path));
+    return realpathSync.native(resolve(path));
   } catch {
     return resolve(path);
   }
@@ -158,7 +158,7 @@ function readContextDigest(root: string): { present: boolean; text: string; sour
     if (!isRegularEntry(c.path, 'file')) return false;
     if (c.isContext && !isRegularEntry(join(root, '.osc'), 'dir')) return false;
     try {
-      return isInside(realpathSync(resolve(root)), realpathSync(c.path));
+      return isInside(realpathSync.native(resolve(root)), realpathSync.native(c.path));
     } catch {
       return false;
     }

@@ -125,7 +125,7 @@ function readContainedRegularFile(realRoot: string, segments: string[]): string 
   }
   if (!expectedStat) return null;
   try {
-    if (!isInside(realRoot, realpathSync(cursor))) return null;
+    if (!isInside(realRoot, realpathSync.native(cursor))) return null;
   } catch {
     return null;
   }
@@ -137,7 +137,7 @@ function readContainedRegularFile(realRoot: string, segments: string[]): string 
     if (!fdStat.isFile() || fdStat.size > MAX_SCAN_FILE_BYTES) return null;
     if (fdStat.dev !== expectedStat.dev || fdStat.ino !== expectedStat.ino) return null;
     // Re-verify realpath containment and inode binding after opening so an ancestor swap cannot escape.
-    const postReal = realpathSync(cursor);
+    const postReal = realpathSync.native(cursor);
     if (!isInside(realRoot, postReal)) return null;
     const postStat = lstatSync(postReal);
     if (postStat.dev !== fdStat.dev || postStat.ino !== fdStat.ino) return null;
@@ -371,12 +371,12 @@ export function scanPublicFilesForSecrets(root: string, options: SecretScanOptio
     if (!confirmedNotGit) {
       throw new Error(`Secret scan failed: unable to inspect Git worktree (${top.error?.message || top.stderr.trim() || `exit ${top.status}`})`);
     }
-    const realRoot = realpathSync(resolve(root));
+    const realRoot = realpathSync.native(resolve(root));
     scanNonGitWalk(realRoot, realRoot, findings);
     return findings;
   }
 
-  const realScanRoot = realpathSync(resolve(topOut));
+  const realScanRoot = realpathSync.native(resolve(topOut));
   let pathsByOid = new Map<string, string[]>();
   let bufferedStagedPaths = 0;
   const flushStaged = () => {

@@ -140,7 +140,7 @@ interface GitCmdResult {
 
 const PLACEHOLDER_RE = /^(?:none\.?$|not recorded\.?$|todo:)/i;
 const toGitPath = (p: string): string => (sep === '\\' ? p.replace(/\\/g, '/') : p);
-const realPathSafe = (p: string): string => { try { return realpathSync(p); } catch { return resolve(p); } };
+const realPathSafe = (p: string): string => { try { return realpathSync.native(p); } catch { return resolve(p); } };
 
 function runGitCmd(root: string, args: string[], budget: ObserveBudget, forceCLocale = false): GitCmdResult {
   const remainingMs = budget.deadlineAt - Date.now();
@@ -388,7 +388,7 @@ function resolveActiveHandoverScopePath(root: string, realGitRoot: string, branc
     ? '.osc/handover.md'
     : relativePath;
   const gitRel = toGitPath(relative(realGitRoot, join(realPathSafe(absRoot), activeRel))).replace(/\/+$/, '');
-  return !gitRel || gitRel.startsWith('..') ? null : gitRel;
+  return !gitRel || gitRel === '..' || gitRel.startsWith('../') ? null : gitRel;
 }
 
 export function observeGitState(root: string, depth = 0, options?: ObserveGitOptions, sharedBudget?: ObserveBudget): ObservedGitState {
@@ -447,7 +447,7 @@ export function observeGitState(root: string, depth = 0, options?: ObserveGitOpt
   const diffCachedRes = git(['diff', '--cached', ...diffFlags]);
   const trackedEntries = !statusRes.ok ? [] : parsePorcelainZ(statusRes.stdout).filter((entry) =>
     entry.path !== '.osc/state' && !entry.path.startsWith('.osc/state/') &&
-    (!realOscState || realOscState.startsWith('..') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
+    (!realOscState || realOscState === '..' || realOscState.startsWith('../') || (entry.path !== realOscState && !entry.path.startsWith(`${realOscState}/`))),
   );
   const dirtyFiles = trackedEntries.slice(0, 20).map((entry) => redactPacketText(entry.path, 120)).filter(Boolean);
   const diffStatRes = git(['diff', '--no-ext-diff', '--no-textconv', '--stat']);
@@ -477,7 +477,7 @@ export function observeGitState(root: string, depth = 0, options?: ObserveGitOpt
     if (expired()) fingerprintValid = false;
   }
 
-  const diffRelCfg = cwdRelFromGit && !cwdRelFromGit.startsWith('..') && depth === 0
+  const diffRelCfg = cwdRelFromGit && cwdRelFromGit !== '..' && !cwdRelFromGit.startsWith('../') && depth === 0
     ? git(['config', '--bool', '--get', 'diff.relative'])
     : null;
   const diffPathPrefix = diffRelCfg?.ok && diffRelCfg.stdout.trim() === 'true' ? `${cwdRelFromGit}/` : '';
@@ -959,7 +959,7 @@ function isContained(root: string, targetPath: string, kind: 'file' | 'dir'): bo
     const st = lstatSync(targetPath);
     if (kind === 'file' ? !st.isFile() : !st.isDirectory()) return false;
     assertNoSymlinkComponents(resolve(root), resolve(targetPath), 'shift path');
-    return isInside(realpathSync(resolve(root)), realpathSync(resolve(targetPath)));
+    return isInside(realpathSync.native(resolve(root)), realpathSync.native(resolve(targetPath)));
   } catch {
     return false;
   }
