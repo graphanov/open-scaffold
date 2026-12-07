@@ -13,20 +13,19 @@ function firstLines(text: string, count: number): string {
 }
 
 describe('public work-record positioning', () => {
-  it('leads the README with the record/handoff/review promise on a repo-native work record', () => {
+  it('leads the README with the shift handover notebook and observed proof promise', () => {
     const firstScreen = firstLines(read('README.md'), 80);
 
     expect(firstScreen).toContain("Your AI agent's work belongs in your repo, not its chat history.");
-    // 167: "harness" left the first screen with the pivot; the promise is the
-    // record, the handoff, and cheap-model review.
-    expect(firstScreen).toContain('review');
+    expect(firstScreen).toContain('shift handover notebook');
+    expect(firstScreen).toContain('observed proof');
     expect(firstScreen).toContain('handoff');
     expect(firstScreen).toContain('repo-native work record');
     expect(firstScreen).toContain('plan');
     expect(firstScreen).toContain('evidence');
     expect(firstScreen).toContain('lessons');
     expect(firstScreen).toContain('resume');
-    expect(firstScreen).toContain('gate');
+    expect(firstScreen).toContain('osc check');
 
     expect(firstScreen).not.toMatch(/agent OS|control plane|compliance-grade|operating system|tamper-proof/i);
   });
@@ -247,15 +246,14 @@ describe('public work-record positioning', () => {
     const startHere = read('docs/START_HERE.md');
     const pkg = JSON.parse(read('package.json')) as { description: string; keywords: string[] };
 
-    expect(firstLines(readme, 100)).toContain('pilot-grade proof boundaries');
-    expect(firstLines(readme, 100)).toContain('AI-assisted work that needs evidence, recovery, and human gates');
+    expect(readme).toContain('pilot-grade proof boundaries');
     expect(readme).toContain('This is not a production-readiness claim');
     expect(faq).toContain('Not as a mature production platform.');
     expect(faq).toContain('pre-1.0');
     expect(faq).not.toContain('Production-ready in the **methodology** sense');
     expect(proof).toContain('The reviewability numbers are evidence for the record layer, not a production-readiness claim.');
     expect(startHere).toContain('pre-1.0 repo record layer');
-    expect(pkg.description).toBe('Pre-1.0 repo-native work-record CLI for AI-agent handoff, evidence, and review.');
+    expect(pkg.description).toBe('Pre-1.0 git-native shift handover notebook and observed proof CLI for AI-assisted work.');
     expect(pkg.keywords).toEqual(expect.arrayContaining(['work-record', 'handoff', 'proof-boundaries', 'pre-1-0']));
   });
 

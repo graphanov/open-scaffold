@@ -69,9 +69,9 @@ describe('first-run documentation truth', () => {
     expect(activeTrace.summary.release_notes).toBe(0);
   });
 
-  it('advertises the installed-CLI guided first-run as the default adoption path', () => {
-    expect(read('README.md')).toContain('npm install --global open-scaffold@0.35.1');
-    expect(read('README.md')).toContain('osc first-run');
+  it('advertises the installed-CLI setup as the default adoption path', () => {
+    expect(read('README.md')).toContain('npm install --global open-scaffold@0.36.0');
+    expect(read('README.md')).toContain('osc init');
     expect(read('docs/START_HERE.md')).toContain('osc first-run');
     expect(read('LLM_QUICKSTART.md')).toContain('osc first-run --non-interactive');
     for (const path of ['README.md', 'docs/START_HERE.md', 'LLM_QUICKSTART.md']) {
@@ -80,14 +80,12 @@ describe('first-run documentation truth', () => {
     }
   });
 
-  it('tells first-time users to run first-run from the target project folder', () => {
+  it('tells first-time users to run setup inside their target project folder', () => {
     const readme = read('README.md');
 
-    expect(readme).toContain('mkdir -p ./my-project');
     expect(readme).toContain('cd ./my-project');
-    expect(readme).toContain('inside the project folder');
+    expect(readme).toContain('inside your project folder');
     expect(readme).toContain('AGENTS.md');
-    expect(readme).toContain('MISSION.md');
     expect(readme).toContain('.osc/');
   });
 

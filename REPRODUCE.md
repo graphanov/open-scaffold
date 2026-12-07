@@ -13,12 +13,12 @@ The claim: a 1.5 KB Open Scaffold resume capsule lets a model preserve decision 
 The receipts are committed in this repo. Validate and compare them without calling any model:
 
 ```bash
-git clone --branch v0.35.1 --depth 1 https://github.com/graphanov/open-scaffold
+git clone --branch v0.36.0 --depth 1 https://github.com/graphanov/open-scaffold
 cd open-scaffold
 
 # Provide the CLI at the same pinned release (global install, or prefix each
-# command below with `npx open-scaffold@0.35.1`)
-npm install --global open-scaffold@0.35.1
+# command below with `npx open-scaffold@0.36.0`)
+npm install --global open-scaffold@0.36.0
 
 # Validate the manifest against its committed receipts (no model, no network)
 osc prove check examples/proof/codex-token-efficient-resume/manifest.json

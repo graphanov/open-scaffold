@@ -125,14 +125,29 @@ function isRealFile(path: string): boolean {
   }
 }
 
+function hasCleanOscDir(root: string): boolean {
+  return isRealDirectory(join(root, OSC_NAMESPACE))
+    && (isRealFile(join(root, OSC_NAMESPACE, 'context.md')) || isRealFile(join(root, OSC_NAMESPACE, 'handover.md')));
+}
+
 export function inspectMission(root: string): MissionState {
   const path = join(root, 'MISSION.md');
-  if (!isRealFile(path)) return { path, defined: false, reason: 'MISSION.md not found or not a regular file' };
-  const text = readText(path);
-  if (text.includes('mission:unset') || text.includes('TODO: define mission')) {
-    return { path, defined: false, reason: 'mission unset marker present' };
+  if (isRealFile(path)) {
+    const text = readText(path);
+    if (text.includes('mission:unset') || text.includes('TODO: define mission')) {
+      return { path, defined: false, reason: 'mission unset marker present' };
+    }
+    return { path, defined: true };
   }
-  return { path, defined: true };
+  const contextPath = join(root, OSC_NAMESPACE, 'context.md');
+  if (isRealDirectory(join(root, OSC_NAMESPACE)) && isRealFile(contextPath)) {
+    const text = readText(contextPath);
+    if (text.includes('context:unset') || text.includes('TODO: define context')) {
+      return { path: contextPath, defined: false, reason: 'context unset marker present' };
+    }
+    return { path: contextPath, defined: true };
+  }
+  return { path, defined: false, reason: 'MISSION.md not found or not a regular file' };
 }
 
 function isPlanAmendmentFile(file: string): boolean {
@@ -167,7 +182,9 @@ export function inspectScaffold(root = process.cwd()): ScaffoldState {
 export function findScaffoldRoot(start = process.cwd()): string | null {
   let current = resolve(start);
   while (true) {
-    if (existsSync(join(current, OSC_NAMESPACE, 'plans')) && existsSync(join(current, OSC_NAMESPACE, 'releases'))) {
+    const hasLegacy = existsSync(join(current, OSC_NAMESPACE, 'plans')) && existsSync(join(current, OSC_NAMESPACE, 'releases'));
+    const hasCleanOsc = hasCleanOscDir(current);
+    if (hasLegacy || hasCleanOsc) {
       return current;
     }
     const parent = dirname(current);
@@ -366,16 +383,27 @@ function findPlanBySlug(root: string, slug: string, stages: readonly (PlanStage 
   return null;
 }
 
-function assertMissionReady(root: string): { missionPath: string; mission: string } {
+function assertMissionReady(root: string): { missionPath: string; mission: string; isOscChangelog?: boolean } {
   const missionPath = join(root, 'MISSION.md');
-  if (!existsSync(missionPath)) {
-    throw new Error(`MISSION.md not found at ${missionPath}`);
+  if (existsSync(missionPath)) {
+    const mission = readFileSync(missionPath, 'utf8');
+    if (mission.includes('mission:unset') || mission.includes('TODO: define mission')) {
+      throw new Error('Mission is not yet defined. Run ./bootstrap.sh or edit MISSION.md first.');
+    }
+    return { missionPath, mission };
   }
-  const mission = readFileSync(missionPath, 'utf8');
-  if (mission.includes('mission:unset') || mission.includes('TODO: define mission')) {
-    throw new Error('Mission is not yet defined. Run ./bootstrap.sh or edit MISSION.md first.');
+  const contextPath = join(root, OSC_NAMESPACE, 'context.md');
+  if (isRealDirectory(join(root, OSC_NAMESPACE)) && isRealFile(contextPath)) {
+    const changelogPath = join(root, OSC_NAMESPACE, 'CHANGELOG.md');
+    if (existsSync(changelogPath) && !isRealFile(changelogPath)) {
+      throw new Error(`Refusing to read/write non-regular file: ${relative(root, changelogPath)}`);
+    }
+    const changelog = existsSync(changelogPath)
+      ? readFileSync(changelogPath, 'utf8')
+      : '# Changelog\n\n## Changelog\n\n<!-- append YYYY-MM-DD entries below this line -->\n';
+    return { missionPath: changelogPath, mission: changelog, isOscChangelog: true };
   }
-  return { missionPath, mission };
+  throw new Error(`MISSION.md not found at ${missionPath}`);
 }
 
 function stampMissionChangelog(root: string, line: string, idempotencyToken?: string, movedRegularDoneFiles: readonly string[] = []): boolean {
@@ -422,8 +450,10 @@ export function createPlanSkeleton(slug: string, stage: PlanCreationStage, start
   const safeSlug = assertSafeSlug(slug);
   const root = requireScaffoldRoot(start);
   const stageDir = join(root, OSC_NAMESPACE, 'plans', stage);
+  const isCleanOsc = hasCleanOscDir(root);
   if (!existsSync(stageDir)) {
-    throw new Error(`Open Scaffold stage folder missing: ${relative(root, stageDir)}`);
+    if (isCleanOsc) mkdirSync(stageDir, { recursive: true });
+    else throw new Error(`Open Scaffold stage folder missing: ${relative(root, stageDir)}`);
   }
   const path = join(stageDir, `${safeSlug}.md`);
   const relativePath = relative(root, path);
@@ -443,8 +473,10 @@ export function createEvidenceNoteSkeleton(slug: string, start = process.cwd(), 
     throw new Error(`Plan not found: ${safeSlug}.md in .osc/plans/{active,backlog,blocked,done}. Create or move the plan before creating evidence.`);
   }
   const releasesDir = join(root, OSC_NAMESPACE, 'releases');
+  const isCleanOsc = hasCleanOscDir(root);
   if (!existsSync(releasesDir)) {
-    throw new Error(`Open Scaffold releases folder missing: ${relative(root, releasesDir)}`);
+    if (isCleanOsc) mkdirSync(releasesDir, { recursive: true });
+    else throw new Error(`Open Scaffold releases folder missing: ${relative(root, releasesDir)}`);
   }
   const isoDate = formatLocalDate(date);
   const path = join(releasesDir, `${isoDate}-${safeSlug}.md`);

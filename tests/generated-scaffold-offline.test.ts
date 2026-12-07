@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
-import { initializeScaffold } from '../src/init.js';
+import { initializeCleanScaffold, initializeScaffold } from '../src/init.js';
 import { packageVersion } from '../src/version.js';
 
 // #324: nothing the CLI writes into a downstream repo may point an agent at a
@@ -149,6 +149,24 @@ describe('generated scaffold is offline-clean (#324)', () => {
       expect(agents).toContain(`npx open-scaffold@${packageVersion()} `);
       expect(agents).not.toContain('npx open-scaffold@latest');
       expect(agents).not.toContain('github.com');
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['agents', 'claude', 'none'] as const)('clean 0.36.0 init (%s) emits offline-clean files with no unpinned npx or github.com', (instructions) => {
+    const target = mkdtempSync(join(tmpdir(), `osc-clean-offline-${instructions}-`));
+    try {
+      initializeCleanScaffold({ target, instructions, skill: 'none' });
+      const files = walk(target);
+      expect(files.length).toBeGreaterThanOrEqual(3);
+      for (const file of files) {
+        const content = readFileSync(file, 'utf8');
+        const where = `clean(${instructions}):${relative(target, file)}`;
+        expect(unpinnedOpenScaffoldRefs(content), where).toEqual([]);
+        expect(content, where).not.toMatch(/github\.com/i);
+        expect(unexpectedUrlAuthorities(content), where).toEqual([]);
+      }
     } finally {
       rmSync(target, { recursive: true, force: true });
     }

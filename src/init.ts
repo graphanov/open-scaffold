@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { createInterface } from 'node:readline/promises';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join, relative as relativePath, resolve, sep } from 'node:path';
@@ -851,4 +853,250 @@ export function listTargetFiles(root: string): string[] {
   }
   walk(root);
   return files.sort();
+}
+
+export const CLEAN_INSTRUCTION_CHOICES = ['agents', 'claude', 'none'] as const;
+export type CleanInstructionChoice = (typeof CLEAN_INSTRUCTION_CHOICES)[number];
+export const CLEAN_SKILL_CHOICES = ['user', 'repo', 'none'] as const;
+export type CleanSkillChoice = (typeof CLEAN_SKILL_CHOICES)[number];
+
+export interface CleanInitOptions {
+  target: string;
+  instructions?: CleanInstructionChoice;
+  skill?: CleanSkillChoice;
+  skillDir?: string;
+  dryRun?: boolean;
+}
+
+export interface CleanInitAction {
+  path: string;
+  action: 'create' | 'append-block' | 'update-block' | 'keep-existing';
+  note: string;
+}
+
+export interface CleanInitResult {
+  target: string;
+  instructions: CleanInstructionChoice;
+  skill: CleanSkillChoice;
+  dryRun: boolean;
+  actions: CleanInitAction[];
+  summary: string;
+}
+
+const MANAGED_BLOCK_START = '<!-- open-scaffold:start -->';
+const MANAGED_BLOCK_END = '<!-- open-scaffold:end -->';
+
+function cleanContextTemplate(project?: ExistingProjectDetection): string {
+  const detected = project ? `Detected project type: ${project.label}.` : 'Keep this file short (5-15 lines): goals, hard constraints, and repo rules.';
+  return `# Project Context
+
+${detected}
+
+## Constraints
+
+- Keep work grounded in observed files, commits, and test results.
+- Small fixes use shift handovers (\`.osc/handover.md\` or \`.osc/shifts/<branch>.md\`); only open a plan (\`osc plan new\`) when work spans multiple shifts or teammates and a human opts in.
+`;
+}
+
+function cleanHandoverTemplate(): string {
+  return `# Shift Handover
+
+## State
+
+Ready for first shift.
+
+## Decisions
+
+- None.
+
+## Dead Ends
+
+- None.
+
+## Verified
+
+- None.
+
+## Next Step
+
+Run \`osc check -- <test-command>\` after changes and update this handover with \`osc handover\`.
+`;
+}
+
+function cleanGitignoreTemplate(): string {
+  return `# Ephemeral local state and check receipts (never committed)
+state/
+`;
+}
+
+function managedInstructionBlock(): string {
+  const version = packageVersion();
+  return `${MANAGED_BLOCK_START}
+## Open Scaffold (Shift Handover Notebook)
+
+- Start a session with \`osc handoff\` (or MCP \`get_handoff\`) to read project context, this branch's shift handover, live git state, and observed checks.
+- For everyday fixes, update the shift handover with \`osc handover --state "..." --next "..."\` (no formal plan needed).
+- Run verification through \`osc check -- <command>\` so \`osc handoff\` records real exit codes and flags stale checks automatically.
+- Only create a plan (\`osc plan new <slug> --stage active\`) when work spans shifts or teammates and a human asks for one.
+- If \`osc\` is not installed globally, prefix commands with \`npx open-scaffold@${version}\`.
+${MANAGED_BLOCK_END}`;
+}
+
+function standaloneInstructionFile(fileName: 'AGENTS.md' | 'CLAUDE.md'): string {
+  return `# ${fileName === 'CLAUDE.md' ? 'Claude' : 'Agent'} Instructions\n\n${managedInstructionBlock()}\n`;
+}
+
+function upsertManagedBlock(existing: string): { content: string; action: 'append-block' | 'update-block' } {
+  const block = managedInstructionBlock();
+  const startIdx = existing.indexOf(MANAGED_BLOCK_START);
+  const endIdx = existing.indexOf(MANAGED_BLOCK_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx);
+    const after = existing.slice(endIdx + MANAGED_BLOCK_END.length);
+    return { content: `${before}${block}${after}`, action: 'update-block' };
+  }
+  const sepPrefix = existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n';
+  return { content: `${existing}${sepPrefix}${block}\n`, action: 'append-block' };
+}
+
+function resolveCleanSkillPath(target: string, skill: CleanSkillChoice, skillDir?: string): string | null {
+  if (skill === 'none') return null;
+  if (skillDir) return join(resolve(skillDir), 'open-scaffold', 'SKILL.md');
+  if (skill === 'user') return join(homedir(), '.agents', 'skills', 'open-scaffold', 'SKILL.md');
+  return join(target, '.agents', 'skills', 'open-scaffold', 'SKILL.md');
+}
+
+function cleanSkillContent(): string {
+  const bundled = join(packageRoot(), 'SKILL.md');
+  if (existsSync(bundled)) return readFileSync(bundled, 'utf8');
+  return `# Open Scaffold Skill\n\n${managedInstructionBlock()}\n`;
+}
+
+export function previewCleanInit(options: CleanInitOptions): CleanInitResult {
+  const target = normalizeKnownSystemAlias(options.target);
+  const instructions = options.instructions ?? 'none';
+  const skill = options.skill ?? 'none';
+  const actions: CleanInitAction[] = [];
+
+  for (const rel of ['.osc/.gitignore', '.osc/context.md', '.osc/handover.md'] as const) {
+    const full = join(target, rel);
+    actions.push({
+      path: rel,
+      action: existsSync(full) ? 'keep-existing' : 'create',
+      note: existsSync(full) ? 'already exists (preserved)' : 'clean .osc/ notebook file',
+    });
+  }
+
+  if (instructions !== 'none') {
+    const fileName = instructions === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
+    const full = join(target, fileName);
+    if (!existsSync(full)) {
+      actions.push({ path: fileName, action: 'create', note: 'agent instructions file' });
+    } else {
+      assertScaffoldWriteDestination(target, full, 'file');
+      const text = readFileSync(full, 'utf8');
+      const startIdx = text.indexOf(MANAGED_BLOCK_START);
+      const endIdx = text.indexOf(MANAGED_BLOCK_END);
+      const hasBlock = startIdx >= 0 && endIdx > startIdx;
+      actions.push({
+        path: fileName,
+        action: hasBlock ? 'update-block' : 'append-block',
+        note: hasBlock ? 'refresh Open Scaffold block (user rules preserved)' : 'append Open Scaffold block at bottom (user rules preserved)',
+      });
+    }
+  }
+
+  const skillPath = resolveCleanSkillPath(target, skill, options.skillDir);
+  if (skillPath) {
+    const displayPath = skill === 'repo' && !options.skillDir ? '.agents/skills/open-scaffold/SKILL.md' : skillPath;
+    actions.push({
+      path: displayPath,
+      action: existsSync(skillPath) ? 'update-block' : 'create',
+      note: 'Open Scaffold agent skill',
+    });
+  }
+
+  const lines = [
+    `${options.dryRun ? 'Dry-run: ' : ''}Open Scaffold clean init in ${target}`,
+    ...actions.map((item) => `  [${item.action}] ${item.path} — ${item.note}`),
+  ];
+  return { target, instructions, skill, dryRun: Boolean(options.dryRun), actions, summary: lines.join('\n') };
+}
+
+export function initializeCleanScaffold(options: CleanInitOptions): CleanInitResult {
+  const preview = previewCleanInit(options);
+  if (options.dryRun) return preview;
+
+  const { target, instructions, skill } = preview;
+  const project = detectExistingProject(target);
+  rejectSymlinkedExistingPath(target);
+  mkdirSync(target, { recursive: true });
+
+  const oscFiles: Array<[string, string]> = [
+    ['.osc/.gitignore', cleanGitignoreTemplate()],
+    ['.osc/context.md', cleanContextTemplate(project)],
+    ['.osc/handover.md', cleanHandoverTemplate()],
+  ];
+
+  for (const [rel, content] of oscFiles) {
+    const dest = join(target, rel);
+    assertScaffoldWriteDestination(target, dest, 'file');
+    if (!existsSync(dest)) {
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+  }
+
+  if (instructions !== 'none') {
+    const fileName = instructions === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
+    const dest = join(target, fileName);
+    assertScaffoldWriteDestination(target, dest, 'file');
+    if (!existsSync(dest)) {
+      writeFileSync(dest, standaloneInstructionFile(fileName), 'utf8');
+    } else {
+      const { content } = upsertManagedBlock(readFileSync(dest, 'utf8'));
+      writeFileSync(dest, content, 'utf8');
+    }
+  }
+
+  const skillPath = resolveCleanSkillPath(target, skill, options.skillDir);
+  if (skillPath) {
+    if (skill === 'repo' && !options.skillDir) {
+      assertScaffoldWriteDestination(target, skillPath, 'file');
+    } else {
+      rejectSymlinkedExistingPath(skillPath);
+    }
+    mkdirSync(dirname(skillPath), { recursive: true });
+    writeFileSync(skillPath, cleanSkillContent(), 'utf8');
+  }
+
+  return {
+    ...preview,
+    summary: [
+      `Initialized clean Open Scaffold in ${target}`,
+      ...preview.actions.map((item) => `  [${item.action}] ${item.path} — ${item.note}`),
+      'Next: run `osc handoff` to inspect your workspace, `osc check -- <cmd>` to record verified checks, or `osc handover` to leave a shift note.',
+    ].join('\n'),
+  };
+}
+
+export async function askInteractiveCleanInit(target: string): Promise<{ instructions: CleanInstructionChoice; skill: CleanSkillChoice }> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    process.stdout.write(`Open Scaffold setup for ${resolve(target)} (creates only 3 files inside .osc/)\n\n`);
+    const instAnswer = (await rl.question('1. Which AI instruction file does your team use? [1] AGENTS.md  [2] CLAUDE.md  [3] Neither (default: 1): ')).trim().toLowerCase();
+    const instructions: CleanInstructionChoice =
+      instAnswer === '2' || instAnswer === 'claude' ? 'claude'
+        : instAnswer === '3' || instAnswer === 'none' || instAnswer === 'neither' ? 'none'
+          : 'agents';
+    const skillAnswer = (await rl.question('2. Install the Open Scaffold skill (SKILL.md)? [1] Per-user (~/.agents/skills)  [2] This repo (.agents/skills)  [3] Skip (default: 3): ')).trim().toLowerCase();
+    const skill: CleanSkillChoice =
+      skillAnswer === '1' || skillAnswer === 'user' ? 'user'
+        : skillAnswer === '2' || skillAnswer === 'repo' ? 'repo'
+          : 'none';
+    return { instructions, skill };
+  } finally {
+    rl.close();
+  }
 }

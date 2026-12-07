@@ -79,7 +79,12 @@ The discipline above works with any editor. The CLI makes it mechanical and adds
 - **Handoff** — `osc handoff` compiles the record into a budgeted, secret-redacted packet so the next reader resumes from truth instead of re-deriving or inventing it. Works after total context loss.
 - **Review and gate** — `osc review` reports plateaus, failing criteria, and requirements worth questioning; `osc gate` turns that into a retry authorization with stop authority that lives outside the worker. Any file-reading model can be the judge, including locally-hosted cheap models. Fails closed: no parseable verdict means no authorization.
 
-Install the CLI once with `npm install --global open-scaffold@0.35.1` (or prefix each command with `npx open-scaffold@0.35.1` if you cannot install globally); pin the same reviewed package version for repeatable installations.
+Install the CLI once with `npm install --global open-scaffold@0.36.0` (or prefix each command with `npx open-scaffold@0.36.0` if you cannot install globally); pin the same reviewed package version for repeatable installations.
+
+### Two-Gear rule (zero ceremony for small fixes)
+
+- **Gear 1 (default for everyday fixes):** Update the branch shift handover (`osc handover --state "..." --dead-end "..." --next "..."` -> `.osc/handover.md` on `main`, or `.osc/shifts/<branch>.md` on feature branches) and run verification via `osc check -- <command>`. **Do NOT create a formal plan or amendment for small single-session fixes.**
+- **Gear 2 (opt-in for multi-shift or multi-person work):** Create a plan (`osc plan new <slug> --stage active`) only when work genuinely spans sessions/teammates or carries open decisions and the human asks for one (or accepts a single suggestion).
 
 ```bash
 osc first-run          # guided: mission + first plan + evidence skeleton

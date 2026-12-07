@@ -17,7 +17,8 @@ import { analyzeFeedback, recordFeedback } from './feedback.js';
 import { askInteractiveFirstRun, formatFirstRunIntro, formatFirstRunPrewrite, formatFirstRunResult, previewFirstRun, previewFirstRunTarget, resolveFirstRunRenderMode, runFirstRun, type FirstRunTargetPreview } from './first-run.js';
 import { runBenchSuite, runHandoffLab } from './bench.js';
 import { CAPTURE_SETUP_TARGETS, isCaptureSetupTarget, renderCaptureSetupText, runCaptureSetup, type CaptureSetupTarget } from './capture-setup.js';
-import { initializeScaffold, scaffoldTiers, type ScaffoldTier } from './init.js';
+import { askInteractiveCleanInit, CLEAN_INSTRUCTION_CHOICES, CLEAN_SKILL_CHOICES, initializeCleanScaffold, initializeScaffold, previewScaffoldInitialization, scaffoldTiers, type CleanInstructionChoice, type CleanSkillChoice, type ScaffoldTier } from './init.js';
+import { readShiftHandover, renderShiftHandoverMarkdown, runObservedCheck, writeShiftHandover } from './shift.js';
 import { runMcpCommand } from './mcp-server.js';
 import { scanPublicFilesForSecrets } from './redaction.js';
 import { computePrCheck, renderPrCheckMarkdown } from './pr-check.js';
@@ -34,28 +35,26 @@ import { formatPlanValidationIssues, hasBlockingIssues, resolvePlanValidationPat
 function coreHelp(): string {
   return `osc — Open Scaffold CLI
 
-Records, handoff packets, and cheap-model review for AI-assisted work.
-A fresh session — or a smaller model — picks up from repo truth, not chat history.
+Shift handover notebook and observed proof for AI-assisted work.
+Keep context, decisions, dead ends, and verified checks in git — not vanished chat history.
 
 Start:
-  osc first-run                                guided mission + first plan (scripts: --non-interactive --slug --mission --goal)
-  osc init --tier <min|standard|max> --target <dir>
+  osc init [--target <dir>] [--instructions agents|claude|none] [--skill user|repo|none] [--dry-run] [--non-interactive]
+  osc first-run                                guided mission + first plan (legacy wizard)
 
-Handoff (compile the work record into a resume packet):
+Handover & observed proof (Gear 1 — everyday shifts, zero plan ceremony):
   osc handoff [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]
-  osc resume [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]        same command, original name
+  osc handover [--state <text>] [--decision <text>]... [--dead-end <text>]... [--next <text>] [--archive]
+  osc note     [same options as osc handover]
+  osc check [--json] -- <command> [args...]    run a check and save a stale-aware observed receipt
+  osc resume [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]
 
-Record (extract and inspect ambient work records):
+Passive capture & MCP:
   osc capture --from <claude-code|codex|jsonl-generic> --transcript <path> [--out <path>] [--detect]
   osc capture verify <record> [--json]
-  osc capture setup <claude-code|codex|all> [--write] [--json]
+  osc mcp serve [--repo <path>]
 
-Review and gate (judgment over recorded attempts):
-  osc review <loop-dir> [--compact] [--format <terminal|markdown|json>]        front door
-  osc analyze <loop-dir> [--compact] [--format <terminal|markdown|json>]       same command
-  osc gate <loop-dir> [--judge-action <continue|stop_impossible|stop_blocked>] [--format <terminal|markdown|json>]
-
-Structured intent (optional criteria source for claims-vs-actual checks):
+Plans (Gear 2 — opt-in for multi-shift or multi-person work):
   osc status [--json]
   osc plan new <slug> --stage <active|backlog|blocked>
   osc amend <plan-slug> [--message <text>]
@@ -64,17 +63,18 @@ Structured intent (optional criteria source for claims-vs-actual checks):
   osc close <plan-slug> [--message <text>] [--recover-mission]
 
 More:
-  osc help --all          full surface: schemas, MCP server, compare/trace, eval
+  osc help --all          full surface including deprecated legacy commands
 `;
 }
 
 function help(): string {
   return `osc — Open Scaffold CLI (full surface)
 
-MISSION.md → plan → run packet/amendment → evidence → verification → close
-Command maturity: stable day-one/day-two commands first; lab and advanced commands are labeled. Removed lab/advanced surfaces are listed separately as migration breadcrumbs.
+Shift handover notebook (.osc/) + observed checks + opt-in plans (MISSION.md → plan → evidence → verify → close)
+Command maturity: stable day-one/day-two commands first; lab and advanced commands are labeled. Deprecated and removed surfaces are listed below.
 
 First-read demo:
+  osc init [--target <dir>] [--instructions agents|claude|none] [--skill user|repo|none] [--dry-run] [--non-interactive]
   osc first-run --non-interactive --slug <slug> --mission <text> --goal <text>
   osc init --tier <min|standard|max> --target <dir> [--force]
   osc init --from-existing --tier min --target <dir> [--force]
@@ -83,9 +83,9 @@ First-read demo:
 
 Stable core protocol:
   osc handoff [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]      alias of osc resume
-  osc review <loop-dir> [--compact] [--format <terminal|markdown|json>]      alias of osc evolve analyze
-  osc analyze <loop-dir> [--compact] [--format <terminal|markdown|json>]      same command, original name
-  osc gate <loop-dir> [--judge-action <action> | --judge-endpoint <url> --judge-model <name>]      alias of osc evolve checkpoint
+  osc handover [--state <text>] [--decision <text>]... [--dead-end <text>]... [--verified <text>]... [--next <text>] [--branch <name>] [--reset] [--archive] [--json]
+  osc note [--state <text>] [--decision <text>]... [--dead-end <text>]... [--next <text>] [--json]      alias of osc handover
+  osc check [--json] -- <command> [args...]
   osc resume [--json] [--plan <slug>] [--ambient-session <id>] [--max-chars <n>]
   osc status [--json]
   osc plan <plan-path>
@@ -106,16 +106,21 @@ Stable core protocol:
   osc schemas list [--json]
   osc schemas show <schema-id>
 
-Run-packet generation (no runtime spawning):
-  osc start <plan-slug-or-path> --runtime <codex|omx|plain|human|custom>
-  osc delegate <plan-path> [run binding options]
-  osc run <plan-path> [--dry-run] [--json] [run binding options]
+Diagnostics and advanced:
+  osc mcp serve [--repo <path>] [--allow-write] [--validate]
+  osc doctor --check secret-scan
+
+Deprecated legacy surfaces (still functional in 0.36.x; scheduled for future removal):
+  osc review <loop-dir> [--compact] [--format <terminal|markdown|json>]      [deprecated] alias of osc evolve analyze
+  osc analyze <loop-dir> [--compact] [--format <terminal|markdown|json>]     [deprecated] synonym of osc review
+  osc gate <loop-dir> [--judge-action <action> | --judge-endpoint <url> --judge-model <name>]      [deprecated] alias of osc evolve checkpoint
+  osc start <plan-slug-or-path> --runtime <codex|omx|plain|human|custom>     [deprecated]
+  osc delegate <plan-path> [run binding options]                             [deprecated]
+  osc run <plan-path> [--dry-run] [--json] [run binding options]             [deprecated]
   osc feedback record <run-id> --source <human|tests|reviewer|benchmark|runtime|codex|hermes> --verdict <pass|retry|reject|block|improve> --scope <run|plan|command|docs|benchmark|runtime> --what-happened <text> --why-it-matters <text> [--repair-hypothesis <text>] [--evidence-path <path>]... --next-action <text> [--json]
   osc feedback analyze <run-id> [--json]
   osc bench suite [--mode simulated] [--fixture <id>]... [--include-ablations] [--ablation-fixture <id>]... [--out <dir>] [--json]
   osc bench handoff-lab [--out <dir>] [--json]
-
-Lab and experimental:
   osc eval init <plan-path> [--out <path>]
   osc audit init <run-or-plan> [--artifact <role> <path>]... [--out <path>]
   osc audit check <audit-manifest-path>
@@ -130,10 +135,6 @@ Lab and experimental:
   osc cockpit config
   osc cockpit test [--dry-run]
   osc cockpit post --event <event> [--message <text>] [--run-id <id>] [--plan <slug>] [--task-id <id>] [--pr <url>] [--evidence-path <path>] [--dry-run]
-
-Diagnostics and advanced:
-  osc mcp serve [--repo <path>] [--allow-write] [--validate]
-  osc doctor --check secret-scan
 
 Removed/repositioned migration appendix (not live maintained commands):
   migration notes: docs/STABILITY.md#command-maturity
@@ -181,25 +182,26 @@ function positional(args: string[], valueFlags: string[]): string[] {
   return out;
 }
 
-function validateOptions(args: string[], valueFlags: string[], booleanFlags: string[], context: string): void {
+function validateOptions(args: string[], valueFlags: string[], booleanFlags: string[], context: string, usageText?: string): void {
   const valueSet = new Set(valueFlags);
   const booleanSet = new Set(booleanFlags);
+  const fail = (message: string): never => die(usageText ? `${message}\n${usageText}` : message, 2);
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (!arg.startsWith('--')) continue;
     const [flag, inlineValue] = arg.split('=', 2);
     if (valueSet.has(flag)) {
       if (arg.includes('=')) {
-        if (!inlineValue) die(`Missing value for ${flag}`, 2);
+        if (!inlineValue) fail(`Missing value for ${flag}`);
         continue;
       }
       const next = args[i + 1];
-      if (!next || next.startsWith('--')) die(`Missing value for ${flag}`, 2);
+      if (!next || next.startsWith('--')) fail(`Missing value for ${flag}`);
       i += 1;
       continue;
     }
     if (booleanSet.has(flag) && !arg.includes('=')) continue;
-    die(`Unknown option for ${context}: ${flag}`, 2);
+    fail(`Unknown option for ${context}: ${flag}`);
   }
 }
 
@@ -365,19 +367,123 @@ function artifactsCommand(mode: ArtifactMode, args: string[]): void {
   console.log('  Note: generic open-scaffold did not spawn a runtime; dispatch via your coordinator or harness adapter.');
 }
 
-function initCommand(args: string[]): void {
-  const initUsage = 'Usage: osc init --tier <min|standard|max> --target <dir> [--force]\n  osc init --from-existing --tier min --target <dir> [--force]\n  osc init --min|--standard|--max --target <dir> [--force]';
+async function initCommand(args: string[]): Promise<void> {
+  const initUsage = [
+    'Usage: osc init [--target <dir>] [--instructions agents|claude|none] [--skill user|repo|none] [--skill-dir <dir>] [--dry-run] [--non-interactive]',
+    '  osc init --tier <min|standard|max> --target <dir> [--force] [--dry-run]',
+    '  osc init --from-existing --tier min --target <dir> [--force] [--dry-run]',
+    '  osc init --min|--standard|--max --target <dir> [--force] [--dry-run]',
+  ].join('\n');
   if (isHelp(args)) { console.log(initUsage); return; }
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === '--tier' || arg === '--target') { i += 1; continue; }
-    if (['--force', '--from-existing', '--min', '--standard', '--max'].includes(arg)) continue;
-    if (arg.startsWith('--')) { console.error(`Unknown option for init: ${arg}`); console.error(initUsage); process.exit(2); }
+  validateOptions(
+    args,
+    ['--tier', '--target', '--instructions', '--skill', '--skill-dir'],
+    ['--force', '--from-existing', '--min', '--standard', '--max', '--dry-run', '--non-interactive', '--yes'],
+    'init',
+    initUsage,
+  );
+  const tierArg = value(args, '--tier');
+  const instructionsArg = value(args, '--instructions');
+  const skillArg = value(args, '--skill');
+  const skillDir = value(args, '--skill-dir');
+  const legacyMode = tierArg !== undefined || has(args, '--min') || has(args, '--standard') || has(args, '--max') || has(args, '--from-existing') || has(args, '--force');
+  if (legacyMode) {
+    if (instructionsArg !== undefined || skillArg !== undefined || skillDir !== undefined) {
+      die('Clean init options (--instructions, --skill, --skill-dir) cannot be combined with legacy --tier/--from-existing/--force init.', 2);
+    }
+    const tierRaw = tierArg ?? (has(args, '--min') ? 'min' : has(args, '--standard') ? 'standard' : has(args, '--max') ? 'max' : undefined);
+    const tier = choice(tierRaw ?? die('Missing --tier'), scaffoldTiers, '--tier') as ScaffoldTier;
+    const legacyTarget = requireValue(args, '--target');
+    const force = has(args, '--force');
+    const fromExisting = has(args, '--from-existing');
+    if (has(args, '--dry-run')) {
+      const preview = previewScaffoldInitialization({ tier, target: legacyTarget, force, fromExisting });
+      const lines = [
+        `Dry-run: legacy ${preview.tier} Open Scaffold init in ${preview.target}`,
+        ...preview.filesToCreate.map((file) => {
+          const isConflict = preview.conflicts.includes(file) || (file.startsWith('.osc/') && preview.conflicts.includes('.osc'));
+          return `  [${isConflict ? (force ? 'overwrite' : 'conflict') : 'create'}] ${file}`;
+        }),
+      ];
+      if (preview.conflicts.length > 0 && !force) {
+        lines.push(`Conflicts (would refuse without --force): ${preview.conflicts.join(', ')}`);
+      }
+      console.log(lines.join('\n'));
+      return;
+    }
+    const result = initializeScaffold({ tier, target: legacyTarget, force, fromExisting });
+    console.log(result.summary);
+    return;
   }
-  const tierRaw = value(args, '--tier') ?? (has(args, '--min') ? 'min' : has(args, '--standard') ? 'standard' : has(args, '--max') ? 'max' : undefined);
-  const tier = choice(tierRaw ?? die('Missing --tier'), scaffoldTiers, '--tier') as ScaffoldTier;
-  const result = initializeScaffold({ tier, target: requireValue(args, '--target'), force: has(args, '--force'), fromExisting: has(args, '--from-existing') });
+  const target = value(args, '--target') ?? process.cwd();
+  const nonInteractive = has(args, '--non-interactive') || has(args, '--yes') || !process.stdin.isTTY || !process.stdout.isTTY;
+  let instructions: CleanInstructionChoice = instructionsArg ? choice(instructionsArg, CLEAN_INSTRUCTION_CHOICES, '--instructions') : 'none';
+  let skill: CleanSkillChoice = skillArg ? choice(skillArg, CLEAN_SKILL_CHOICES, '--skill') : 'none';
+  if (!nonInteractive && !instructionsArg && !skillArg) {
+    const answers = await askInteractiveCleanInit(target);
+    instructions = answers.instructions;
+    skill = answers.skill;
+  }
+  const result = initializeCleanScaffold({ target, instructions, skill, skillDir, dryRun: has(args, '--dry-run') });
   console.log(result.summary);
+}
+
+function handoverCommand(args: string[], alias: 'handover' | 'note' = 'handover'): void {
+  const usageText = `Usage: osc ${alias} [--state <text>] [--decision <text>]... [--dead-end <text>]... [--verified <text>]... [--next <text>] [--branch <name>] [--reset] [--archive] [--json]`;
+  if (isHelp(args)) { console.log(usageText); return; }
+  const valueFlags = ['--state', '--decision', '--dead-end', '--verified', '--next', '--branch'];
+  const boolFlags = ['--reset', '--archive', '--json'];
+  validateOptions(args, valueFlags, boolFlags, alias);
+  const state = value(args, '--state');
+  const decisions = values(args, '--decision');
+  const deadEnds = values(args, '--dead-end');
+  const verified = values(args, '--verified');
+  const nextStep = value(args, '--next');
+  const branch = value(args, '--branch');
+  const reset = has(args, '--reset');
+  const archive = has(args, '--archive');
+  const wantsJson = has(args, '--json');
+  const hasWrites = state !== undefined || decisions.length > 0 || deadEnds.length > 0 || verified.length > 0 || nextStep !== undefined || reset || archive;
+  const root = findScaffoldRoot(process.cwd()) ?? process.cwd();
+  if (!hasWrites) {
+    const current = readShiftHandover(root, branch);
+    if (wantsJson) console.log(JSON.stringify(current, null, 2));
+    else if (current.present) console.log(renderShiftHandoverMarkdown(current.branch, current.sections).trimEnd());
+    else console.log(`No shift handover recorded yet (would write ${current.path}).\nRun: osc ${alias} --state "<current state>" --next "<next step>"`);
+    return;
+  }
+  const written = writeShiftHandover(root, { state, decisions, deadEnds, verified, nextStep, branch, reset, archive });
+  if (wantsJson) {
+    console.log(JSON.stringify(written, null, 2));
+    return;
+  }
+  console.log(`Updated shift handover: ${written.relativePath}${written.branch ? ` (branch: ${written.branch})` : ''}`);
+  if (written.archivedPath) console.log(`Archived previous handover: ${written.archivedPath}`);
+}
+
+function checkCommand(args: string[]): void {
+  const usageText = 'Usage: osc check [--json] -- <command> [args...]';
+  if (args.length === 0 || isHelpArg(args[0])) { console.log(usageText); return; }
+  const sepIndex = args.indexOf('--');
+  const flagArgs = sepIndex >= 0 ? args.slice(0, sepIndex) : args.filter((arg) => arg === '--json');
+  const cmdArgs = sepIndex >= 0 ? args.slice(sepIndex + 1) : args.filter((arg) => arg !== '--json');
+  for (const flag of flagArgs) {
+    if (flag !== '--json') die(`Unknown option for check: ${flag}\n${usageText}`, 2);
+  }
+  if (!cmdArgs.length) die(usageText, 2);
+  const wantsJson = flagArgs.includes('--json');
+  const callerCwd = process.cwd();
+  const root = findScaffoldRoot(callerCwd) ?? callerCwd;
+  const { receipt, receiptPath, stdout, stderr } = runObservedCheck(root, cmdArgs, { cwd: callerCwd });
+  if (wantsJson) {
+    console.log(JSON.stringify({ receipt, receipt_path: receiptPath }, null, 2));
+  } else {
+    if (stdout) process.stdout.write(stdout);
+    if (stderr) process.stderr.write(stderr);
+    const cwdSuffix = receipt.cwd && receipt.cwd !== '.' ? ` in ${receipt.cwd}` : '';
+    console.error(`[osc check ${receipt.status.toUpperCase()}] ${receipt.command}${cwdSuffix} (${receipt.duration_ms}ms @ ${receipt.head_short ?? 'local'}) -> ${receiptPath}`);
+  }
+  process.exitCode = receipt.exit_code;
 }
 
 async function firstRunCommand(args: string[]): Promise<void> {
@@ -771,11 +877,12 @@ function resumeCommand(args: string[], commandName = 'resume'): void {
     }
   }
   try {
-    const root = findScaffoldRoot(process.cwd()) ?? process.cwd();
+    const callerCwd = process.cwd();
+    const root = findScaffoldRoot(callerCwd) ?? callerCwd;
     const commandPrefix = ['run', 'run-script'].includes(process.env.npm_command ?? '') && process.env.npm_lifecycle_event === 'osc'
       ? 'npm run osc --'
       : undefined;
-    const result = compileResume(root, { planSlug: value(args, '--plan'), ambientSession: value(args, '--ambient-session'), maxChars, commandPrefix });
+    const result = compileResume(root, { planSlug: value(args, '--plan'), ambientSession: value(args, '--ambient-session'), maxChars, commandPrefix, callerCwd });
     if (has(args, '--json')) console.log(JSON.stringify(result.summary, null, 2));
     else process.stdout.write(result.packet);
   } catch (error) {
@@ -1189,12 +1296,13 @@ async function main(): Promise<void> {
     switch (command) {
       case '-h': case '--help': case 'help': console.log(args.includes('--all') || args[0] === 'all' ? help() : coreHelp()); return;
       case '-v': case '--version': case 'version': console.log(packageVersion()); return;
-      case 'init': initCommand(args); return;
+      case 'init': await initCommand(args); return;
       case 'first-run': await firstRunCommand(args); return;
       case 'resume': resumeCommand(args); return;
-      // Product-named front door: handoff/review/gate are stable aliases of
-      // resume / evolve analyze / evolve checkpoint. analyze stays as a synonym.
       case 'handoff': resumeCommand(args, 'handoff'); return;
+      case 'handover': handoverCommand(args, 'handover'); return;
+      case 'note': handoverCommand(args, 'note'); return;
+      case 'check': checkCommand(args); return;
       case 'review': case 'analyze':
         if (args.some(isHelpArg)) { console.log(reviewAliasHelp(command)); return; }
         await evolveCommand(['analyze', ...args]); return;

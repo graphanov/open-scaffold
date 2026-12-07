@@ -4,112 +4,111 @@
 
 **Your AI agent's work belongs in your repo, not its chat history.**
 
-Ambient work records, compact handoffs, and bounded review/gate checks from cheap and local models — for AI-assisted work that needs evidence, recovery, and human gates, with pilot-grade proof boundaries.
+A git-native **shift handover notebook** and **observed proof envelope** for AI-assisted work — clean plain-text files inside `.osc/`, branch-aware handovers, stale-aware check receipts, and a read-only MCP server. Zero lock-in to any single model, agent, or git host.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
 [![npm](https://img.shields.io/npm/v/open-scaffold.svg)](https://www.npmjs.com/package/open-scaffold)
-[![Works with](https://img.shields.io/badge/Works%20with-Any%20agent-green.svg)](#vendor-neutral-by-design)
+[![Works with](https://img.shields.io/badge/Works%20with-Any%20agent-green.svg)](#it-is-just-files)
 [![Runtime deps](https://img.shields.io/badge/Runtime%20deps-Zero-blue.svg)](package.json)
 
 </div>
 
 ## The problem
 
-You pay frontier prices for review, status checks, and "where were we" because nothing cheaper can be trusted. Cheaper models guess; when a chat ends, the work's memory dies with it; the next session reconstructs from a scrollback buffer and invents what it can't recover.
+When an AI coding session ends — or when a teammate picks up your branch in another tool (Claude Code, Codex, Antigravity, Cursor) — chat memory vanishes. The next session re-reads half the repo, repeats dead ends you already hit, or trusts an outdated "all tests pass" summary after someone made one last edit.
 
 ## What it does
 
-Open Scaffold keeps a repo-native work record — git-tracked, observed-fact files about what your agents did — and turns it into three things:
+Open Scaffold keeps a tiny, repo-native work record inside `.osc/` and turns it into three practical primitives:
 
-- **Record (ambient).** Extracted from observed facts — transcripts, receipts, test results — costing the working model nothing. `osc capture --from claude-code|codex` reads a finished session into a record with no worker cooperation. Add a plan and evidence files to check claims against intent; feedback and lessons carry forward instead of being relearned.
-- **Handoff.** `osc handoff` compiles the record into a budgeted, secret-redacted packet so the next reader — a fresh session, a smaller model, another vendor's agent, or a teammate — resumes from truth instead of re-deriving or inventing it.
-- **Review and gate.** `osc review` reports plateaus, failing criteria, and requirements worth questioning; `osc gate` turns that into a retry authorization with stop authority outside the worker. Any file-reading model can be the judge. Fails closed: no parseable verdict means no authorization.
+- **Shift handovers (Gear 1 — zero plan ceremony).** `osc handover` (or `osc note`) writes a concise 5-part shift note — **State**, **Decisions**, **Dead Ends**, **Verified**, **Next Step**. On `main` it writes `.osc/handover.md`; on feature branches it writes `.osc/shifts/<branch>.md` so parallel teammates and PRs never merge-conflict.
+- **Observed proof (0 frontier tokens).** `osc check -- <command>` runs your real test/build command locally and saves a redacted receipt (exit code, commit SHA, working-tree fingerprint) under gitignored `.osc/state/checks/`. `osc handoff` automatically flags any check **`STALE`** the moment code changes afterward.
+- **Handoff & MCP reader.** `osc handoff` (Markdown or `--json`) and `osc mcp serve` (`get_handoff`, `get_shift`) give any fresh session, tool, or teammate the exact current state, live git diff summary, and verified checks in one read.
+- **Opt-in plans (Gear 2 — only when work spans shifts).** Small fixes never need a formal plan. When a task spans multiple sessions or people and a human opts in, `osc plan new <slug> --stage active`, `osc amend`, `osc evidence new`, and `osc close` keep intent, evidence, and lessons durable.
 
 | Command | Meaning |
 | --- | --- |
-| `osc handoff` | Compile the work record into a resume packet for the next session or model. |
-| `osc review` | Review recorded attempts: plateaus, failing criteria, question-the-requirement signals. |
-| `osc gate` | Authorize or block the next attempt from the analysis plus an optional independent judge. |
-
-## What's measured
-
-The interesting result is not "the scaffold makes your agent smarter" — measured, it does not. A naked frontier model matched or beat every scaffolded arm on in-session task quality. That dead result is published at equal weight with the wins.
-
-What the record fixes is amnesia and memory errors. In preregistered trials, a mid-tier reviewer model answering factual questions about finished work — graded against answer keys committed before it ran — hit **94% accuracy with the record vs 30% without, zero confident wrong-history answers, at half the review cost**. The record turns a cheap model into a trustworthy auditor. Boundaries in [`docs/PROOF_HARNESS.md`](docs/PROOF_HARNESS.md).
-
-A bounded Codex cold-resume fixture: a 1,557-byte resume capsule vs 419,233 bytes of raw transcript, three replicates per arm, decision quality tied at 6/6 on a deterministic human-facing reader-usability rubric, **4.330033x fewer tokens** (median 137,327 → 31,715). One cold-resume decision, not a universal claim. This is not a production-readiness claim.
-
-Audit every receipt, zero spend: [`REPRODUCE.md`](REPRODUCE.md).
+| `osc init` | 2-question setup: creates only 3 clean files inside `.osc/`, lets you pick ONE instruction file (or none) and optional skill install. |
+| `osc handoff` | Compile context, branch shift handover, live git state, and observed checks into a resume packet (`--json` supported). |
+| `osc handover` / `osc note` | Update the current branch's shift handover (`.osc/handover.md` or `.osc/shifts/<branch>.md`). |
+| `osc check -- <cmd>` | Run a local test/build command and save a stale-aware observed receipt. |
+| `osc capture` | Passively extract observed metadata from finished Claude Code or Codex transcripts. |
+| `osc mcp serve` | Expose repo handover, shift, plan, and check state to any MCP-capable coding agent. |
 
 ## Start in 60 seconds
 
-Install the CLI once, pinned to the reviewed release:
+Install the CLI once, pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.35.1
+npm install --global open-scaffold@0.36.0
 ```
 
-Then scaffold a project folder:
+Then run `osc init` inside your project folder:
 
 ```bash
-mkdir -p ./my-project
 cd ./my-project
-osc first-run
+osc init
 ```
 
-Run `first-run` inside the project folder where Open Scaffold should write `AGENTS.md`, `MISSION.md`, and `.osc/`. Three questions produce `MISSION.md`, an active plan with acceptance criteria, and an evidence skeleton. Use your generated plan's slug in place of `first-slice` below.
+`osc init` asks two questions — which single instruction file your team uses (`AGENTS.md`, `CLAUDE.md`, or neither; safely appending a delimited block if the file already exists) and whether to install the reusable `SKILL.md` (`~/.agents/skills` or repo-local). By default it creates only **3 files inside `.osc/`** (no forced devcontainers, no root shell scripts, no `docs/` collisions, no `github.com` assumptions).
 
-`osc` provides `osc plan new`, `osc evidence new`, `osc amend`, and `osc close`. Pin the same reviewed package version whenever you reinstall or upgrade so every session runs a version you chose.
-
-If you cannot install globally, run the pinned release instead: `npx open-scaffold@0.35.1 <command>` (for example `npx open-scaffold@0.35.1 first-run`). Pin the same version for the whole session; never use an unpinned npx fetch or the mutable `latest` tag.
-
-Do one bounded piece of work, run the project's own checks, and fill the generated evidence note with actual results, remaining work, and the next action. A generated skeleton or passing structural check does not prove the work is finished. Preserve the record in git, then start the next session in the same project folder:
+Everyday workflow:
 
 ```bash
-osc verify
-osc handoff --plan first-slice
+# Run verification so Open Scaffold records an observed, stale-aware receipt
+osc check -- npm test
+
+# Leave a crisp shift note for the next session or teammate (branch-scoped automatically)
+osc handover --state "Auth refresh middleware fixed" --dead-end "Sync token lock deadlocked under retries" --next "Add timeout test"
+
+# Start the next session (any agent, any teammate)
+osc handoff
 ```
 
-Scope changed? `osc amend first-slice --message "what changed"` — committed intent changes through amendments. More plans: `osc plan new <slug> --stage active`.
+Need a formal multi-shift plan? Opt in only when useful: `osc plan new <slug> --stage active` → `osc evidence new <slug>` → `osc verify` → `osc close <slug> --message "verified"`.
 
-Close only after the acceptance criteria are complete, real verification results are linked, and the review decision is recorded: `osc close first-slice --message "verified first slice"`. Keep a plan active while work remains. The full [first session-to-session walkthrough](docs/START_HERE.md#your-first-session-to-session-handoff) explains evidence annotations and closure checks.
+If you cannot install globally, run the pinned release instead: `npx open-scaffold@0.36.0 <command>` (for example `npx open-scaffold@0.36.0 init`). Pin the same version across sessions; never use an unpinned npx fetch or the mutable `latest` tag.
 
-Want the discipline without the CLI? [`SKILL.md`](SKILL.md) — the methodology works with plain files.
+Want the discipline without the CLI? [`SKILL.md`](SKILL.md) — the convention works with plain files.
 
 ## It is just files
 
 ```text
-MISSION.md                     why this repo exists
-.osc/plans/                    scoped work with acceptance criteria (active/backlog/done/blocked)
-.osc/runs/<run>/run.json       handoff package for a worker or reviewer
-.osc/releases/                 evidence notes and release records
+.osc/
+  .gitignore                   ignores ephemeral .osc/state/ receipts
+  context.md                   short project context & constraints (5-15 lines)
+  handover.md                  Gear 1 shift handover on the default branch
+  shifts/<branch>.md           branch-scoped shift handovers (zero PR merge conflicts)
+  plans/                       Gear 2 opt-in plans (created only if you use plans)
 ```
 
-No daemon, no database, no SaaS — reviewable in a PR, survives any tool change.
+Existing `0.35.x` repos with root `MISSION.md`, `.osc/plans/`, and `.osc/releases/` continue to work with zero forced migration. No daemon, no database, no SaaS — works on GitHub, GitLab, Bitbucket, Azure DevOps, or air-gapped local git.
 
-## Mental model
+## What Open Scaffold is NOT
 
-- **You** own the goal, taste, risk, merge, and publish gates.
-- **Your agent** does the work — Open Scaffold never runs or disciplines it.
-- **Open Scaffold** keeps the record: what was asked, what happened, what was claimed versus verified, what the next session needs to know.
+- **Not an AI judge or reviewer persona** — humans own review, merge, publish, and release. (Legacy `review`/`gate`/`evolve` commands remain functional in `0.36.x` under `osc help --all` as deprecated.)
+- **Not an agent launcher or orchestrator** — modern coding agents have native subagents; Open Scaffold never spawns runtimes. (Legacy `run`/`start`/`delegate` are deprecated.)
+- **Not a chat cockpit** — Slack/Discord notification glue (`cockpit`) is deprecated.
+- **Not a magic intelligence boost** — measured in our bounded experiments, it does not make a frontier model smarter in-session; its value is preventing amnesia, dead-end repetition, and unverified claims across handoffs.
 
-Use for multi-session AI work, PRs needing intent and evidence, audit-sensitive delivery. Skip for one-off scripts and prototypes that die in one session.
+## Measured evidence & honest limits
 
-## Honest limits
+Pre-1.0 (`v0.36.x`). This is not a production-readiness claim; evidence is pilot-grade proof boundaries recorded in [`docs/PROOF_HARNESS.md`](docs/PROOF_HARNESS.md) and [`REPRODUCE.md`](REPRODUCE.md):
 
-Pre-1.0 (`v0.35.x`). Does not make your model smarter — it makes the loop around the model disciplined. Maturity contract: [`docs/STABILITY.md`](docs/STABILITY.md). Claim ledger: [`docs/PROOF_HARNESS.md`](docs/PROOF_HARNESS.md). Raw receipts: [`harness-bench`](https://github.com/graphanov/harness-bench).
+- In preregistered trials, a fresh reviewer answering factual questions about finished work scored **94% accuracy with the record vs 30% without** (and 96–97% vs 36% in the `review-2` replication).
+- In the checked-in Codex cold-resume fixture (`examples/proof/codex-token-efficient-resume`), a 1,557-byte resume capsule vs 419,233 bytes of raw transcript tied 6/6 on a deterministic human-facing reader-usability rubric using **4.330033x fewer tokens** (median 137,327 → 31,715).
+- Full maturity contract, backward-compatibility rules, and deprecated command list: [`docs/STABILITY.md`](docs/STABILITY.md).
 
 ## Key docs
 
-- [`docs/START_HERE.md`](docs/START_HERE.md) — the single entry point.
+- [`docs/START_HERE.md`](docs/START_HERE.md) — entry guide and walkthroughs.
 - [`docs/MCP.md`](docs/MCP.md) — connect MCP-capable coding agents to repo truth.
-- [`docs/PROOF_HARNESS.md`](docs/PROOF_HARNESS.md) — measured claims, raw pointers, proof boundaries.
-- [`docs/STABILITY.md`](docs/STABILITY.md) — command maturity, version truth, honest limits.
-- [`REPRODUCE.md`](REPRODUCE.md) — audit every receipt, zero spend.
-- [`SKILL.md`](SKILL.md) — the methodology as a portable agent skill.
+- [`docs/PROOF_HARNESS.md`](docs/PROOF_HARNESS.md) — measured claims, negative results, and proof boundaries.
+- [`docs/STABILITY.md`](docs/STABILITY.md) — command maturity, `0.36.0` deprecations, version truth, honest limits.
+- [`REPRODUCE.md`](REPRODUCE.md) — audit committed receipts with zero spend.
+- [`SKILL.md`](SKILL.md) — portable agent skill for Two-Gear handovers.
 - [`docs/FAQ.md`](docs/FAQ.md) — deeper questions.
-- [`docs/GLOSSARY.md`](docs/GLOSSARY.md) — the vocabulary.
 
 ## Dogfooded
 
-Open Scaffold is built with Open Scaffold. This repo carries its own mission, plans, run records, evidence notes, decisions, and releases — inspect the method instead of taking it on faith.
+Open Scaffold is built with Open Scaffold. This repo carries its own mission, plans, evidence notes, decisions, and releases — inspect the method instead of taking it on faith.

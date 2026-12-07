@@ -44,6 +44,7 @@ describe('npm package payload', () => {
     expect(paths).toContain('dist/cli.js');
     expect(paths).toContain('dist/mcp-cli.js');
     expect(paths).toContain('README.md');
+    expect(paths).toContain('SKILL.md');
     expect(paths.filter((path) => path.startsWith('packages/runtime-omx/'))).toEqual([
       'packages/runtime-omx/README.md',
     ]);
@@ -252,6 +253,53 @@ describe('npm package payload', () => {
       expect(ignore).toContain('tasks.db*');
       expect(ignore).toContain('cockpit.json');
       expect(existsSync(join(target, '.osc/cockpit.example.json'))).toBe(true);
+
+      // Verify clean 0.36.0 init installs the real packaged SKILL.md (not fallback text) from the npm tarball.
+      const cleanTarget = mkdtempSync(join(tmpdir(), 'open-scaffold-clean-init-'));
+      const userSkillDir = mkdtempSync(join(tmpdir(), 'open-scaffold-user-skill-'));
+      try {
+        const expectedSkill = readFileSync(join(repoRoot, 'SKILL.md'), 'utf8');
+        expect(existsSync(join(packageDir, 'SKILL.md'))).toBe(true);
+
+        execFileSync('node', [
+          join(packageDir, 'dist/cli.js'),
+          'init',
+          '--target',
+          cleanTarget,
+          '--instructions',
+          'agents',
+          '--skill',
+          'repo',
+          '--non-interactive',
+        ], {
+          cwd: cleanTarget,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const repoInstalledSkill = readFileSync(join(cleanTarget, '.agents/skills/open-scaffold/SKILL.md'), 'utf8');
+        expect(repoInstalledSkill).toBe(expectedSkill);
+        expect(repoInstalledSkill).toContain('name: oscd');
+
+        execFileSync('node', [
+          join(packageDir, 'dist/cli.js'),
+          'init',
+          '--target',
+          cleanTarget,
+          '--instructions',
+          'none',
+          '--skill',
+          'user',
+          '--skill-dir',
+          userSkillDir,
+          '--non-interactive',
+        ], {
+          cwd: cleanTarget,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        expect(readFileSync(join(userSkillDir, 'open-scaffold/SKILL.md'), 'utf8')).toBe(expectedSkill);
+      } finally {
+        rmSync(cleanTarget, { recursive: true, force: true });
+        rmSync(userSkillDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(packDir, { recursive: true, force: true });
       rmSync(extractDir, { recursive: true, force: true });

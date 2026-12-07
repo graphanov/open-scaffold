@@ -22,7 +22,7 @@ export interface HandoffValidation {
   overBudget: boolean;
 }
 
-function redactLocalText(value: string): string {
+export function redactLocalText(value: string): string {
   return redactSecrets(String(value ?? ''))
     .replace(/\/(?:Users|home|tmp|private|var|Volumes)\/[^\s`'"),;]+/g, '[local-path omitted]')
     .replace(/(^|[\s`'"(,;])\/(?:workspace|workspaces|workdir|repo)(?=$|[\s`'"),;])/g, '$1[local-path omitted]')

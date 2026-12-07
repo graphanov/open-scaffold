@@ -4,6 +4,19 @@ This is a curated human-readable changelog. It compresses the detailed `MISSION.
 
 For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
 
+## v0.36.0 — Clean `.osc/` Two-Gear shift handover and observed proof (candidate)
+
+Status: prepared release candidate in source; npm publication and GitHub Release `v0.36.0` remain pending explicit owner publication gates (observed live npm `latest` remains `0.35.1` until published).
+
+Highlights:
+
+- **Ultra-clean 3-file `.osc/` default setup (#325):** running `osc init` without legacy `--tier` creates only `.osc/.gitignore`, `.osc/context.md`, and `.osc/handover.md` with zero root-repo pollution, no forced devcontainers, no colliding `docs/`, and no forced dual `AGENTS.md` + `CLAUDE.md`.
+- **Interactive, idempotent, scriptable `osc init` (#325):** asks two questions (pick ONE instruction file or none, safely appending/updating a delimited managed block without touching existing team rules; optionally install `SKILL.md` into `~/.agents/skills` or `.agents/skills`), with `--dry-run` and full scriptable flags (`--non-interactive`, `--instructions`, `--skill`).
+- **Branch-aware Gear 1 shift handovers (`osc handover` / `osc note`):** writes `.osc/handover.md` on `main`/`master`/non-git and `.osc/shifts/<branch-slug>.md` on feature branches so parallel teammates and PRs never merge-conflict; Gear 2 plans (`osc plan new`) remain strictly opt-in for multi-shift work and store changelogs in `.osc/CHANGELOG.md` when root `MISSION.md` is absent.
+- **Deterministic observed proof (`osc check -- <command>`):** runs local test/build commands and saves redacted receipts (exit code, commit SHA, working-tree fingerprint) under gitignored `.osc/state/checks/`; `osc handoff` and MCP (`get_handoff`, `get_shift`) automatically mark receipts **`FRESH`** or **`STALE`** if code changes afterward.
+- **Full `0.35.x` backward compatibility + clean deprecations:** existing `MISSION.md` + `.osc/plans/` + `.osc/releases/` repos and `--tier min|standard|max` invocations keep working unchanged; retired legacy surfaces (`review`, `analyze`, `gate`, `evolve`, `run`, `delegate`, `start`, `cockpit`, `bench`, `prove`, `feedback`) move off default help into a clearly labeled deprecated section of `osc help --all` and `docs/STABILITY.md`.
+- **Plain-English positioning:** rewrites `README.md` and `SKILL.md` around the shift-handover notebook and observed-proof mental model.
+
 ## v0.35.1 — Security hardening and close-recovery release
 
 Status: published to [npm as `open-scaffold@0.35.1`](https://www.npmjs.com/package/open-scaffold/v/0.35.1), with `latest` pointing to `0.35.1`, and [GitHub Release `v0.35.1`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.1) from merged commit `aeb3572f60b669d9db5da8dcd6a24751d63baab7` ([trusted publishing run 47703828892](https://github.com/graphanov/open-scaffold/actions/runs/47703828892), transparency log `4284140975`).
