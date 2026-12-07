@@ -6,7 +6,7 @@ For live package truth, check npm. For live release truth, check GitHub Releases
 
 ## v0.37.0 — Non-breaking hardening, dual-fingerprint checks, and legacy freeze manifest
 
-Status: prepared release candidate on branch `feat/0370-non-breaking-hardening` (plan 216); observed published release remains `0.36.0` until owner merge, npm publish, and GitHub Release gates run.
+Status: published to [npm as `open-scaffold@0.37.0`](https://www.npmjs.com/package/open-scaffold/v/0.37.0), with `latest` pointing to `0.37.0`, and [GitHub Release `v0.37.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.37.0) from merged commit `e40dab05c1dded8edd4fdc86a4cf200d7366044b` (PR #336; [trusted publishing run 47842495524](https://github.com/graphanov/open-scaffold/actions/runs/47842495524), transparency log `4287203054`).
 
 Highlights:
 
