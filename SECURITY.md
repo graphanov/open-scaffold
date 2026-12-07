@@ -1,58 +1,31 @@
 # Security Policy
 
-Open Scaffold is a repo-native workflow record. It helps humans and agents plan, execute, verify, and hand off AI-assisted work, but it is not a security scanner, sandbox, or runtime supervisor by itself. For the full structural-vs-correctness boundary and local-state split, see [`docs/TRUST_BOUNDARIES.md`](docs/TRUST_BOUNDARIES.md).
+Open Scaffold is a zero-dependency local CLI for honest branch shift notes, dual-fingerprint local test receipts, passive session-history capture, and a strictly read-only 3-tool MCP bridge for locked-down / no-shell AI hosts. It is not a security scanner, sandbox, or compliance certification tool. See [`docs/STABILITY.md`](docs/STABILITY.md) for maturity and honest limits.
 
 ## Reporting a vulnerability
 
-Please report security issues through GitHub Security Advisories for this repository when available, or open a minimal public issue that asks for a private contact path without disclosing exploit details.
+Please report security issues through GitHub Security Advisories for this repository when available, or open a minimal public issue asking for a private contact path without disclosing exploit details.
 
 Include:
 
 - affected version or commit;
-- affected command, workflow, or package surface;
+- affected command, workflow, or MCP tool;
 - reproduction steps using non-sensitive test data;
-- expected impact and any required attacker capability.
+- expected impact and required attacker capability.
 
-Do not include real tokens, webhook URLs, private repo content, customer data, or other secrets in public issues.
+Do not include real API keys, tokens, webhook URLs, private repo content, or customer data in public issues.
 
 ## Release and publishing posture
 
-The npm publishing workflow uses GitHub Actions trusted publishing with least-privilege job permissions:
-
-- `contents: read`
-- `id-token: write`
-
-The workflow pins the npm CLI used by the privileged publish job instead of installing `npm@latest` at publish time. Version bumps, actual npm publication, GitHub Release updates, and merge/publish decisions remain owner-gated.
+The npm publishing workflow (`.github/workflows/publish-npm.yml`) uses GitHub Actions trusted publishing with least-privilege permissions (`contents: read`, `id-token: write`), pins the npm CLI version, validates inputs via environment variables, and requires explicit owner dispatch. Humans own merge, npm publication, and GitHub Releases.
 
 ## Dependency maintenance
 
-Dependabot monitors:
+Open Scaffold ships with **zero runtime npm dependencies** (`package.json` contains only `devDependencies` for TypeScript and Vitest). Dependabot monitors GitHub Actions workflows and root `package.json` devDependencies; automated update PRs still require local verification and owner review.
 
-- GitHub Actions workflow dependencies;
-- the root npm package;
-- the private `packages/runtime-omx` npm manifest.
+## Local safety boundaries
 
-Security or dependency bot output is review input, not automatic truth. Changes still need local verification and owner review before merge/publish.
-
-## Optional native dependency posture
-
-The root package intentionally ships without optional native dependencies. The core scaffold files, plan workflow, run packets, evidence notes, and GitHub-based task tracking should install without fetching native database artifacts.
-
-If a future local task database returns, it needs a dedicated plan and review gate before reintroducing native optional installs. Until then, use GitHub Issues or another external task bridge for task tracking rather than implying a bundled `osc task` database path.
-
-## Runtime command boundaries
-
-Open Scaffold core does not spawn agents. `osc run` records runtime intent and writes a `run.json` package; external coordinators, humans, runtime harnesses, or runtime-specific packages decide whether and how to execute it. The retired root adapter/dispatch commands are historical and should not be treated as current security controls.
-
-For `@open-scaffold/runtime-omx`:
-
-- default behavior validates a run packet and writes receipt/evidence artifacts;
-- real OMX launch requires explicit `--allow-spawn`;
-- `--omx-command` is a trusted-operator override for local/manual use, not a value that should come from untrusted files or remote input;
-- commit, push, merge, publish, credential management, destructive filesystem operations, and runtime certification remain outside the adapter's authority.
-
-## Cockpit webhook configuration
-
-`.osc/cockpit.json` is trusted local/operator configuration. Webhook URLs can send messages to external Discord or Slack endpoints, so keep this file out of git, avoid pasting real URLs into public artifacts, and rotate any webhook that may have been exposed.
-
-Open Scaffold masks webhook URLs in summaries, but masking is not a substitute for treating the config file as sensitive local configuration.
+- **Read-only MCP bridge (`osc mcp serve` / `osc-mcp`):** exposes only `get_handoff`, `get_shift`, and `get_status` over local `stdio`. It has no write tools, no `resources/*` endpoints, makes zero network calls, disables optional Git index locks, and never spawns runtimes.
+- **No agent spawning or external execution authority:** Open Scaffold never launches AI agents, commits, pushes, merges, or publishes.
+- **Symlink & path containment:** `.osc/` writes, shift notes, check receipts, and captured transcript paths enforce symlink and workspace-containment checks and redact common secret patterns and private paths.
+- **Local secret scanning (`osc scan`):** convenience check for obvious tokens, webhooks, and personal local paths in staged and non-ignored text files — helpful hygiene, not a substitute for dedicated secret-scanning controls.

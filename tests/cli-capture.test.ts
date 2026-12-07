@@ -20,7 +20,7 @@ function run(args: string[], cwd: string) {
 
 function tempRepo() {
   const target = mkdtempSync(join(tmpdir(), 'osc-capture-cli-'));
-  execFileSync(process.execPath, ['--import', tsxLoader, cli, 'init', '--tier', 'min', '--target', target], { encoding: 'utf8' });
+  execFileSync(process.execPath, ['--import', tsxLoader, cli, 'init', '--non-interactive', '--target', target], { encoding: 'utf8' });
   return target;
 }
 
@@ -355,7 +355,8 @@ describe.skipIf(process.platform === 'win32')('osc capture output link refusals'
   it.each([false, true])('refuses a default final link with hook-safe=%s and keeps evidence and transcript bytes', (hookSafe) => {
     const repo = tempRepo();
     const { transcript, original } = localTranscript(repo);
-    const target = join(repo, '.osc/releases/kept.md');
+    const target = join(repo, '.osc/shifts/kept.md');
+    mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, 'keep evidence\n');
     const output = join(repo, '.osc/state/ambient/interrupted.json');
     mkdirSync(dirname(output), { recursive: true });
@@ -373,7 +374,8 @@ describe.skipIf(process.platform === 'win32')('osc capture output link refusals'
   it.each([false, true])('refuses a default parent link with hook-safe=%s before creating output', (hookSafe) => {
     const repo = tempRepo();
     const { transcript, original } = localTranscript(repo);
-    const target = join(repo, '.osc/releases');
+    const target = join(repo, '.osc/shifts');
+    mkdirSync(target, { recursive: true });
     const before = readdirSync(target).sort();
     const parent = join(repo, '.osc/state/ambient');
     mkdirSync(dirname(parent), { recursive: true });
@@ -443,5 +445,142 @@ describe.skipIf(process.platform === 'win32')('osc capture output link refusals'
     expect(result.stderr).toContain('must not overwrite --transcript');
     expect(readFileSync(transcript, 'utf8')).toBe(original);
     expect(readlinkSync(inputAlias)).toBe(transcript);
+  });
+
+  it('skips automatic hook capture silently in uninitialized projects without .osc/', () => {
+    const plainDir = mkdtempSync(join(tmpdir(), 'osc-capture-plain-'));
+    const codexHome = mkdtempSync(join(tmpdir(), 'osc-codex-home-'));
+    const sessionsDir = join(codexHome, 'sessions', '2026', '12', '07');
+    mkdirSync(sessionsDir, { recursive: true });
+    const rolloutPath = join(sessionsDir, 'rollout-2026-12-07T10-00-00-thread-uninit.jsonl');
+    writeFileSync(rolloutPath, readFileSync(join(fixtures, 'codex.jsonl'), 'utf8'), 'utf8');
+
+    const codexRes = spawnSync(
+      process.execPath,
+      [codexNotifyHook, JSON.stringify({ type: 'agent-turn-complete', 'thread-id': 'thread-uninit', cwd: plainDir })],
+      { cwd: plainDir, env: { ...process.env, CODEX_HOME: codexHome }, encoding: 'utf8' },
+    );
+    expect(codexRes.status).toBe(0);
+    expect(readdirSync(plainDir)).toEqual([]);
+
+    const claudeRes = spawnSync(process.execPath, [ambientHook], {
+      cwd: plainDir,
+      input: JSON.stringify({ transcript_path: join(fixtures, 'claude-code.jsonl'), session_id: 'uninit-claude', cwd: plainDir }),
+      encoding: 'utf8',
+    });
+    expect(claudeRes.status).toBe(0);
+    expect(readdirSync(plainDir)).toEqual([]);
+  });
+
+  it('persists inferred-tool and unconfirmed-patch fidelity through osc capture -> verify -> handoff, and keeps hooks safe on null input or unignored .osc/', () => {
+    const repo = tempRepo();
+    const rollout = join(repo, 'tmp-rollout.jsonl');
+    writeFileSync(
+      rollout,
+      [
+        JSON.stringify({ timestamp: '2026-12-07T18:00:00.000Z', type: 'session_meta', payload: { id: 'cli-e2e', cwd: '/work/repo' } }),
+        JSON.stringify({
+          timestamp: '2026-12-07T18:00:01.000Z',
+          type: 'response_item',
+          payload: { type: 'custom_tool_call', call_id: 'c1', name: 'exec', input: 'await tools.exec_command({cmd:"npm test"}); await tools.apply_patch("*** Begin Patch\\n*** Add File: /work/repo/never-finished.md\\n*** End Patch");' },
+        }),
+      ].join('\n'),
+      'utf8',
+    );
+    const capRes = run(['capture', '--from', 'codex', '--transcript', rollout, '--session-id', 'cli-fidelity-e2e'], repo);
+    expect(capRes.status, capRes.stderr).toBe(0);
+    const recordPath = join(repo, '.osc/state/ambient/cli-fidelity-e2e.json');
+    expect(existsSync(recordPath)).toBe(true);
+
+    const verifyRes = run(['capture', 'verify', recordPath, '--json'], repo);
+    expect(verifyRes.status, verifyRes.stderr).toBe(0);
+    const report = JSON.parse(verifyRes.stdout) as {
+      transcript_observed: {
+        tool_count_fidelity: string;
+        files_touched: { count: number; samples: string[] };
+        patch_outcomes: { attempted: number; confirmed: number; unknown: number };
+        fidelity_notes: string[];
+      };
+    };
+    expect(report.transcript_observed.tool_count_fidelity).toBe('inferred_from_exec_source');
+    expect(report.transcript_observed.files_touched.samples).toEqual([]);
+    expect(report.transcript_observed.patch_outcomes).toMatchObject({ attempted: 1, confirmed: 0, unknown: 1 });
+    expect(report.transcript_observed.fidelity_notes).toContain('tool-counts-inferred-from-exec-source');
+    expect(report.transcript_observed.fidelity_notes).toContain('patch-edits-unconfirmed=1');
+
+    const handoffRes = run(['handoff', '--ambient-session', 'cli-fidelity-e2e'], repo);
+    expect(handoffRes.status, handoffRes.stderr).toBe(0);
+    expect(handoffRes.stdout).toContain('tool-counts-inferred-from-exec-source');
+
+    // Malformed `null` hook payloads exit 0 on both hook wrappers
+    expect(spawnSync(process.execPath, [codexNotifyHook, 'null'], { cwd: repo, encoding: 'utf8' }).status).toBe(0);
+    expect(spawnSync(process.execPath, [ambientHook], { cwd: repo, input: 'null', encoding: 'utf8' }).status).toBe(0);
+
+    // Git repo with .osc/ created by `osc handover` BEFORE `osc init` (no .osc/.gitignore) must NOT receive unattended stageable receipts
+    const unignoredGit = mkdtempSync(join(tmpdir(), 'osc-hook-unignored-'));
+    const codexHome = mkdtempSync(join(tmpdir(), 'osc-codex-unignored-'));
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unignoredGit, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'hook@example.test'], { cwd: unignoredGit, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Hook Test'], { cwd: unignoredGit, stdio: 'ignore' });
+    expect(run(['handover', '--state', 'Handover before init', '--next', 'Run init'], unignoredGit).status).toBe(0);
+    expect(existsSync(join(unignoredGit, '.osc/handover.md'))).toBe(true);
+    expect(existsSync(join(unignoredGit, '.osc/.gitignore'))).toBe(false);
+
+    const sessDir = join(codexHome, 'sessions', '2026', '12', '07');
+    mkdirSync(sessDir, { recursive: true });
+    writeFileSync(join(sessDir, 'rollout-2026-12-07T18-00-00-thread-unignored.jsonl'), readFileSync(join(fixtures, 'codex.jsonl'), 'utf8'));
+
+    const hookCodex = spawnSync(
+      process.execPath,
+      [codexNotifyHook, JSON.stringify({ type: 'agent-turn-complete', 'thread-id': 'thread-unignored', cwd: unignoredGit })],
+      { cwd: unignoredGit, env: { ...process.env, CODEX_HOME: codexHome }, encoding: 'utf8' },
+    );
+    expect(hookCodex.status).toBe(0);
+    expect(existsSync(join(unignoredGit, '.osc/state/ambient'))).toBe(false);
+
+    const hookClaude = spawnSync(process.execPath, [ambientHook], {
+      cwd: unignoredGit,
+      input: JSON.stringify({ transcript_path: join(fixtures, 'claude-code.jsonl'), session_id: 'unignored-claude', cwd: unignoredGit }),
+      encoding: 'utf8',
+    });
+    expect(hookClaude.status).toBe(0);
+    expect(existsSync(join(unignoredGit, '.osc/state/ambient'))).toBe(false);
+
+    // Tracked receipt matching a later .gitignore rule must NOT be overwritten by either automatic hook
+    const trackedGit = mkdtempSync(join(tmpdir(), 'osc-hook-tracked-'));
+    const codexTrackedHome = mkdtempSync(join(tmpdir(), 'osc-codex-tracked-'));
+    execFileSync('git', ['init', '-b', 'main'], { cwd: trackedGit, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'hook@example.test'], { cwd: trackedGit, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Hook Test'], { cwd: trackedGit, stdio: 'ignore' });
+    mkdirSync(join(trackedGit, '.osc/state/ambient'), { recursive: true });
+    const trackedClaudeFile = join(trackedGit, '.osc/state/ambient/tracked-claude.json');
+    const trackedCodexFile = join(trackedGit, '.osc/state/ambient/rollout-2026-12-07T18-00-00-thread-tracked.json');
+    writeFileSync(trackedClaudeFile, '{"preserved":"claude"}\n', 'utf8');
+    writeFileSync(trackedCodexFile, '{"preserved":"codex"}\n', 'utf8');
+    execFileSync('git', ['add', '-f', '.osc/state/ambient'], { cwd: trackedGit, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'track legacy receipts'], { cwd: trackedGit, stdio: 'ignore' });
+    writeFileSync(join(trackedGit, '.osc/.gitignore'), 'state/\n', 'utf8');
+
+    const trackedSessDir = join(codexTrackedHome, 'sessions', '2026', '12', '07');
+    mkdirSync(trackedSessDir, { recursive: true });
+    writeFileSync(join(trackedSessDir, 'rollout-2026-12-07T18-00-00-thread-tracked.jsonl'), readFileSync(join(fixtures, 'codex.jsonl'), 'utf8'));
+
+    expect(
+      spawnSync(
+        process.execPath,
+        [codexNotifyHook, JSON.stringify({ type: 'agent-turn-complete', 'thread-id': 'thread-tracked', cwd: trackedGit })],
+        { cwd: trackedGit, env: { ...process.env, CODEX_HOME: codexTrackedHome }, encoding: 'utf8' },
+      ).status,
+    ).toBe(0);
+    expect(readFileSync(trackedCodexFile, 'utf8')).toBe('{"preserved":"codex"}\n');
+
+    expect(
+      spawnSync(process.execPath, [ambientHook], {
+        cwd: trackedGit,
+        input: JSON.stringify({ transcript_path: join(fixtures, 'claude-code.jsonl'), session_id: 'tracked-claude', cwd: trackedGit }),
+        encoding: 'utf8',
+      }).status,
+    ).toBe(0);
+    expect(readFileSync(trackedClaudeFile, 'utf8')).toBe('{"preserved":"claude"}\n');
   });
 });

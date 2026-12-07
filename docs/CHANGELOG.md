@@ -1,8 +1,23 @@
 # Open Scaffold changelog
 
-This is a curated human-readable changelog. It compresses the detailed `MISSION.md` changelog, `.osc/releases/` evidence notes, GitHub PR history, and GitHub Releases into adoption-facing release groups.
+This is a curated human-readable changelog. For live package truth, check npm (`npm view open-scaffold version dist-tags --json`). For live release truth, check GitHub Releases.
 
-For live package truth, check npm. For live release truth, check GitHub Releases. Repository evidence notes describe what was prepared and, when applicable, the publication proof after trusted publishing/GitHub Release follow-through.
+## v0.40.0 — Small, sharp, and honest (evidence-driven breaking cleanup)
+
+Status: prepared on branch `feat/v040-small-sharp-honest` from `main` @ `06a2059` (awaiting review, owner merge, and publication).
+
+Breaking removals (based on the 22-session `v0.37.0` enterprise trial in `docs/PROOF_HARNESS.md`):
+
+- **Retired all 24 previously frozen legacy files (`9,221` gross LOC):** removed `evolution`, `evolution-efficiency`, `reviewer`, `bench`, `audit`, `first-run`, `compare`, `cockpit`, `trace`, `artifacts`, `runtime-profiles`, `usage`, `pr-summary`, `pr-check`, `feedback`, `mcp-resources`, `start`, `schema-registry`, and `packages/runtime-omx/`.
+- **Retired all 5 Gear 2 formal plan / amendment / evidence-chain modules (`2,094` gross LOC):** removed `scaffold`, `evidence`, `evidence-chain`, `plan-validate`, and `validation`, along with legacy `--tier` init flags, Gear 2 CLI commands (`plan`, `amend`, `close`, `evidence`, `verify`), root shell scripts (`verify.sh`, `amend.sh`, `close.sh`, `bootstrap.sh`, `delegate.sh`), `python/` plan parser, `.devcontainer/`, and the 5 retired Gear 2 GitHub Actions workflows.
+- **Migration path:** users who still need formal plans or retired commands can pin `open-scaffold@0.37.0` (`npm install --global open-scaffold@0.37.0` or `npx open-scaffold@0.37.0 <command>`, and `git checkout v0.37.0` for `packages/runtime-omx`). Pre-1.0 `^0.37.0` ranges will not auto-upgrade to `0.40.0`.
+
+Kept & sharpened:
+
+- **Core shift handovers & dual-fingerprint checks (`osc init`, `osc handover`/`osc note`, `osc handoff`/`osc resume`, `osc check`, `osc status`):** clean 3-file `.osc/` setup, branch-scoped shift notes, non-destructive section patching, dual-fingerprint check receipts with honest skip-rerun guidance, bumped handoff JSON schema (`open-scaffold.handoff.v2`), and a Gear 1 `osc status` (`open-scaffold.status.v1`) reporting notebook, branch note, Git, check freshness, and captured session counts.
+- **3-tool read-only MCP bridge (`osc mcp serve` / `osc-mcp`):** shrunk strictly to `get_handoff` (now compact `≤ 6 KB` by default; pass `include_history: true` for full output), `get_shift` (with strict off-branch check isolation), and `get_status`; removed `--allow-write`, all 13 retired tools, and `resources/*`; positioned honestly for locked-down / no-shell AI hosts only.
+- **Codex 0.146 `osc capture` parser fix (`src/capture.ts`):** extracts real inner tool names (`exec_command`, `apply_patch`, `update_plan`) from Codex 0.146 `custom_tool_call` `exec` payloads (and standalone `payload.name`) plus workspace-relative patched file paths from `*** Update/Add/Delete/Move to File:` headers instead of collapsing calls to `custom_tool_call` and `files_touched: 0`.
+- **Plain-English docs & lean package:** rewrote `README.md`, `SKILL.md`, and the 8 surviving `docs/` pages in plain English; simplified `osc doctor --check secret-scan` to `osc scan`; trimmed maintained TypeScript source by `60.6%` (from `18,744` LOC across `43` files to `7,383` LOC across `13` files).
 
 ## v0.37.0 — Non-breaking hardening, dual-fingerprint checks, and legacy freeze manifest
 
@@ -46,7 +61,7 @@ Highlights:
 
 ## v0.35.0 — Reliable setup and task handoffs
 
-Status: published to [npm as `open-scaffold@0.35.0`](https://www.npmjs.com/package/open-scaffold/v/0.35.0), with `latest` pointing to `0.35.0`, after owner-approved merge of [PR #283](https://github.com/graphanov/open-scaffold/pull/283). [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/37537279815) and [GitHub Release `v0.35.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.0) use the approved merged commit `678d6cf36b6876889b43adbbc50af34fe142fa7a`. [Publication evidence](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md) records the package provenance and fresh npm-only first-session-to-session smoke.
+Status: published to [npm as `open-scaffold@0.35.0`](https://www.npmjs.com/package/open-scaffold/v/0.35.0), with `latest` pointing to `0.35.0`, after owner-approved merge of [PR #283](https://github.com/graphanov/open-scaffold/pull/283). [Trusted publishing](https://github.com/graphanov/open-scaffold/actions/runs/37537279815) and [GitHub Release `v0.35.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.35.0) use the approved merged commit `678d6cf36b6876889b43adbbc50af34fe142fa7a`. [Publication evidence](https://github.com/graphanov/open-scaffold/blob/v0.37.0/.osc/releases/2026-10-06-182-0350-publication-follow-through.md) records the package provenance and fresh npm-only first-session-to-session smoke.
 
 Highlights:
 
@@ -73,8 +88,8 @@ Evidence:
 - Release-sync evidence note: `.osc/releases/2026-07-02-176-prepare-open-scaffold-0350-release-sync.md`
 - Release-preparation PR: https://github.com/graphanov/open-scaffold/pull/248 (merged).
 - Maintenance PR: https://github.com/graphanov/open-scaffold/pull/283 (merged).
-- Maintenance evidence: [plan 180](../.osc/releases/2026-10-06-180-repository-revival.md).
-- Publication plan / evidence: [182-0350-publication-follow-through](../.osc/releases/2026-10-06-182-0350-publication-follow-through.md).
+- Maintenance evidence: [plan 180](https://github.com/graphanov/open-scaffold/blob/v0.37.0/.osc/releases/2026-10-06-180-repository-revival.md).
+- Publication plan / evidence: [182-0350-publication-follow-through](https://github.com/graphanov/open-scaffold/blob/v0.37.0/.osc/releases/2026-10-06-182-0350-publication-follow-through.md).
 - Trusted publishing run: https://github.com/graphanov/open-scaffold/actions/runs/37537279815
 - GitHub Release: https://github.com/graphanov/open-scaffold/releases/tag/v0.35.0
 - npm: https://www.npmjs.com/package/open-scaffold/v/0.35.0

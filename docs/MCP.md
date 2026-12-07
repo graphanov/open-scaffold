@@ -1,26 +1,52 @@
-# Open Scaffold MCP Server
+# Open Scaffold MCP Server (Read-Only Bridge)
 
-Open Scaffold can expose repository truth through MCP (Model Context Protocol) so MCP-capable agents can inspect plans, mission context, evidence notes, and scaffold health without reimplementing markdown parsing.
+Open Scaffold ships a tiny, zero-dependency, **strictly read-only** MCP (Model Context Protocol) stdio server exposing just **3 tools**:
 
-The server is local-first and optional:
+1. `get_handoff` — compiles the read-only shift handoff packet (compact `≤ 6 KB` JSON-RPC wire output by default; pass `{"include_history": true}` for full unclipped check output tails and dirty file lists).
+2. `get_shift` — reads the current or requested branch's shift handover note, live Git state, and local check receipts (strictly omitting checkout-local check receipts whenever a different branch is requested so check results never leak across branches).
+3. `get_status` — returns workspace health (`.osc/` initialization, context file, active branch shift note, live Git summary, local check counts, and captured session count).
 
-- stdio transport only;
-- no network access required;
-- read-only by default;
-- write tools are visible but blocked unless the server starts with `--allow-write`;
-- no agent spawning, runtime launching, deployment, publication, or approval automation.
+## When to use MCP (and when NOT to)
 
-Install the CLI once with `npm install --global open-scaffold@0.35.0` or use the [per-user installation](START_HERE.md#install-the-cli). The examples below run the installed `osc-mcp` binary. If your desktop client has its own search path, set `command` to the full path of that binary.
+In our 22-session `v0.37.0` trial ([`PROOF_HARNESS.md`](PROOF_HARNESS.md)):
 
-## Solo coding-agent quickstart
+- **Use MCP for locked-down / no-shell AI hosts:** When an AI client has **zero terminal or filesystem access**, the 3-tool read-only MCP bridge gave fresh sessions clean, compact (`≤ 6 KB`) shift notes and check status with zero cross-branch mix-ups (`2/2` pass).
+- **Skip MCP for normal shell-capable coding agents:** When an agent already has terminal access (Claude Code, Codex CLI, Cursor terminal), MCP did not beat plain CLI speed by enough to justify setup overhead. Just run `osc handoff`, `osc handover`, `osc check`, and `osc status` directly.
 
-Use this path when you are already inside an MCP-capable coding agent such as
-Claude Code, Codex, Cursor, Continue, or another local MCP client and you want
-the agent to read Open Scaffold repo truth.
+## Strictly read-only
 
-Replace `/absolute/path/to/repo` with the repository root you want the agent to
-inspect. This config invokes the installed `osc-mcp` binary and
-keeps the server read-only:
+Starting in `v0.40.0`:
+- All write tools (`create_plan`, `amend_plan`, `close_plan`, `create_evidence`) and `--allow-write` are **retired**.
+- All formal-plan / evolution tools (`list_plans`, `get_plan`, `get_mission`, `list_evidence`, `get_evidence`, `search_plans`, `list_amendments`, `analyze_loop`, `gate_loop`) are **retired**.
+- MCP `resources/*` endpoints are **retired**.
+
+The server runs strictly over local `stdio`, makes zero network calls, never writes files, and never spawns runtimes.
+
+## Start the server
+
+Install once pinned to a reviewed release:
+
+```bash
+npm install --global open-scaffold@0.40.0
+```
+
+Run over `stdio`:
+
+```bash
+osc mcp serve --repo /absolute/path/to/repo
+# equivalent binary:
+osc-mcp --repo /absolute/path/to/repo
+```
+
+Run a quick status check without starting `stdio`:
+
+```bash
+osc mcp serve --repo /absolute/path/to/repo --validate
+```
+
+## Client configuration example
+
+Replace `/absolute/path/to/repo` with your repository path:
 
 ```json
 {
@@ -36,288 +62,31 @@ keeps the server read-only:
 }
 ```
 
-If your client accepts a single command string instead of JSON command/args, use
-the same argv shape:
+*(For Codex CLI, name the server with underscores: `codex mcp add open_scaffold -- osc-mcp --repo /absolute/path/to/repo`.)*
+
+## Smoke-testing over JSON-RPC
+
+List the 3 tools:
 
 ```bash
-osc-mcp --repo /absolute/path/to/repo
-```
-
-Client config wrappers differ, but the command and args above are the portable
-part:
-
-- Claude Code / Claude Desktop: put the `open_scaffold` server object in the
-  MCP config surface your client supports.
-- Codex CLI: use an underscore server name (`open_scaffold`) so tool names are
-  sanitized predictably.
-- Cursor: place the same `mcpServers.open_scaffold` object in the project or
-  user MCP config.
-- Continue: put the same command and args under its MCP server list.
-
-This is not a compatibility matrix. It is the local stdio command Open Scaffold
-ships; use each client's current MCP docs for the surrounding config file
-location and reload behavior.
-
-### Try these first
-
-Once connected, ask your agent to call these read tools before it reads source
-files:
-
-- `get_status` — mission state, plan counts, and local scaffold validation.
-- `get_handoff` — the current resume packet compiled from repo truth. Pass `{"plan":"<active-plan-slug>"}` to pin a task when several workers are active. Compact ambient summaries, when present, remain repo-wide observed transcript evidence rather than task ownership.
-- `list_plans` — active/backlog/done/blocked plan inventory.
-- `list_evidence`, then `get_evidence` — evidence inventory, then one evidence
-  note by path, file name, or slug. `get_evidence` needs an existing evidence
-  note to read.
-
-### Verify the connection
-
-These line-delimited JSON-RPC smoke checks exercise the same packaged command
-without needing a full client UI.
-
-Call `get_status`:
-
-```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}' \
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   | osc-mcp --repo /absolute/path/to/repo
 ```
 
-Call `get_handoff`:
+Fetch compact handoff (`≤ 6 KB` by default):
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_handoff","arguments":{}}}' \
   | osc-mcp --repo /absolute/path/to/repo
 ```
 
-Pass `{"ambient_session":"<id>"}` in `arguments` to select one captured ambient record by
-safe session filename. Missing records are nonblocking and do not grant approval,
-correctness certification, retry authorization, execution authority, or spawn authority.
-
-For a task-specific handoff, pass `{"plan":"<active-plan-slug>"}` instead of `{}` in the call's `arguments`. The selected plan uses its latest coherently bound run. Explicit selection or multiple active plans exclude unbound runs; a default single-active-plan handoff may include a legacy unbound run. You can combine the `plan` and `ambient_session` selectors, but an ambient transcript still does not establish task ownership.
-
-Both responses should be JSON-RPC `result` envelopes with `structuredContent`.
-
-### Authority boundary
-
-By default MCP is read-only. Starting the server with `--allow-write` only
-enables scaffold-file helpers such as plan, amendment, close, and evidence
-file creation/mutation. It still has no authority to spawn runtimes, launch
-adapters, run shell commands, commit, push, open PRs, merge, publish, release,
-deploy, read secrets, or use credentials.
-
-## Start the server
-
-From an Open Scaffold repository:
+Inspect another branch's shift note safely (checkout-local checks omitted automatically):
 
 ```bash
-osc mcp serve
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_shift","arguments":{"branch":"feat/other-branch"}}}' \
+  | osc-mcp --repo /absolute/path/to/repo
 ```
 
-From any directory, point at a repository root:
+## Need the older 16-tool Gear 2 MCP server?
 
-```bash
-osc mcp serve --repo /absolute/path/to/repo
-```
-
-After local install/build, these are equivalent:
-
-```bash
-osc mcp serve --repo /absolute/path/to/repo
-osc-mcp --repo /absolute/path/to/repo
-node dist/cli.js mcp serve --repo /absolute/path/to/repo
-node dist/mcp-cli.js --repo /absolute/path/to/repo
-```
-
-Health check without starting the stdio loop:
-
-```bash
-osc mcp serve --repo /absolute/path/to/repo --validate
-```
-
-That prints JSON with mission status, plan counts, and the same local scaffold validation used by `osc verify`, without launching runtimes or subprocesses.
-
-## Tools
-
-Read tools work without extra flags:
-
-- `list_plans` — list plan slugs and paths, optionally filtered by `active`, `backlog`, `blocked`, or `done`.
-- `get_plan` — parse one plan into structured sections, acceptance criteria, verification steps, and raw markdown.
-- `get_mission` — return mission status, goals, non-goals, and recent changelog entries.
-- `list_evidence` — list `.osc/releases/` evidence notes, optionally filtered by slug.
-- `get_evidence` — read an evidence note by path, file name, or latest note matching a slug.
-- `get_status` — return mission state, plan counts, and local verification status.
-- `search_plans` — full-text search across plan markdown.
-- `list_amendments` — list amendment files for a plan.
-
-The product front door is exposed read-only (plan 167):
-
-- `get_handoff` — compile the handoff/resume packet from repo truth; equivalent to `osc handoff`, with optional `plan` to select an active plan, `ambient_session` for one compact ambient capture summary, and `max_chars` for the packet budget.
-- `analyze_loop` — analyze a recorded evolution loop: plateau state, per-criterion deltas, recommendation; equivalent to `osc review` / `osc analyze`.
-- `gate_loop` — compute the judgment checkpoint and retry authorization for a loop, optionally folding in an independent judge ruling; equivalent to `osc gate`. The gate rules on the record but cannot modify it, so a cheap or locally-hosted judge model needs no write access.
-
-Write tools are intentionally gated:
-
-- `create_plan`
-- `amend_plan`
-- `close_plan`
-- `create_evidence`
-
-Without `--allow-write`, write tools return JSON-RPC error code `-32000` with:
-
-```text
-Write operations require --allow-write flag
-```
-
-Only enable writes for a trusted local client and a repository where the operator expects file mutation:
-
-```bash
-osc mcp serve --repo /absolute/path/to/repo --allow-write
-```
-
-Write tools use the same lifecycle helpers as the CLI. Fill newly generated TODO sections before the first commit. Preserve committed plan goal, scope, and criterion wording through amendments; factual checklist completion and reserved ` | Evidence: <reference-only-list>` suffixes may be updated without changing intent. Lifecycle helpers may update Status/stage bookkeeping. For manual operation outside MCP, use CLI first, a supported shell helper if unavailable, and schema-preserving manual fallback only when neither is available for that operation.
-
-## Resources
-
-The server exposes these resource URIs:
-
-- `osc://plans/active`
-- `osc://plans/backlog`
-- `osc://plans/done`
-- `osc://plans/blocked`
-- `osc://releases/latest`
-- `osc://mission/goals`
-- `osc://mission/changelog`
-- `osc://rules`
-- `osc://roadmap`
-
-Plan resources return JSON. Rules, roadmap, and latest evidence return markdown.
-
-## JSON-RPC smoke checks
-
-Initialize:
-
-```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}' \
-  | osc mcp serve --repo /absolute/path/to/repo
-```
-
-List tools:
-
-```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | osc mcp serve --repo /absolute/path/to/repo
-```
-
-Read-only write gate:
-
-```bash
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_plan","arguments":{"slug":"test-plan","stage":"backlog"}}}' \
-  | osc mcp serve --repo /absolute/path/to/repo
-```
-
-Expected result: JSON-RPC error code `-32000`.
-
-## Client configuration examples
-
-Replace `/absolute/path/to/repo` with the Open Scaffold repository you want the
-client to inspect. These examples invoke the same installed `osc-mcp` command as
-the solo quickstart.
-
-### Claude Code / Claude Desktop
-
-```json
-{
-  "mcpServers": {
-    "open_scaffold": {
-      "command": "osc-mcp",
-      "args": [
-        "--repo",
-        "/absolute/path/to/repo"
-      ]
-    }
-  }
-}
-```
-
-### Cursor
-
-```json
-{
-  "mcpServers": {
-    "open_scaffold": {
-      "command": "osc-mcp",
-      "args": [
-        "--repo",
-        "/absolute/path/to/repo"
-      ]
-    }
-  }
-}
-```
-
-### Continue
-
-```json
-{
-  "experimental": {
-    "modelContextProtocolServers": [
-      {
-        "name": "open_scaffold",
-        "command": "osc-mcp",
-        "args": [
-          "--repo",
-          "/absolute/path/to/repo"
-        ]
-      }
-    ]
-  }
-}
-```
-
-### Codex CLI
-
-```bash
-codex mcp add open_scaffold -- osc-mcp --repo /absolute/path/to/repo
-```
-
-Name the server with underscores (`open_scaffold`, not `open-scaffold`).
-Observed on codex-cli 0.139.0: tools are namespaced under a sanitized server
-name, and a hyphenated registration makes every tool call fail instantly with
-"user cancelled MCP tool call" while the tool listing still works.
-
-### Hermes Agent
-
-Hermes configuration uses YAML, but the command shape is the same:
-
-```yaml
-mcp_servers:
-  open_scaffold:
-    command: osc-mcp
-    args:
-      - --repo
-      - /absolute/path/to/repo
-```
-
-## Boundary notes
-
-- MCP exposes local scaffold state; it does not make MCP the source of truth.
-- Git-tracked Open Scaffold files, evidence notes, and recorded review/approval decisions remain the durable record. GitHub issues/PRs or another tracker are optional bindings; the local MCP server does not require a GitHub account or remote-document reading.
-- `--allow-write` only enables scaffold file helpers. It still does not authorize runtime spawning, shell execution, commits, pushes, PRs, merges, publication, release mutation, deployment, secret reads, or credential changes.
-
-## Readiness posture
-
-The current MCP server is useful, local-first, and optional. It is not yet a contract-stable integration surface.
-
-Smoke-verified clients (2026-06-12, plan 167): Claude Code (inline `--mcp-config`, `get_handoff` returned the live resume packet in 3 turns) and Codex CLI 0.139.0 (global `codex mcp add open_scaffold`, same tool, same packet). These are one-shot receipts, not a compatibility matrix.
-
-The 2026-05-29 MCP posture ADR keeps the surface read-oriented while Open Scaffold matures the surrounding contracts. Before MCP is promoted as standardized/conformance-tested, it needs:
-
-- versioned tool and resource schema fixtures;
-- golden JSON-RPC smoke fixtures for initialize, tool/resource listing, tool calls, resource reads, and error responses;
-- a compatibility matrix for documented clients;
-- a stability/deprecation policy for tool names, resource URIs, input schemas, and output fields;
-- an explicit decision on whether the zero-dependency JSON-RPC loop remains sufficient or whether adopting `@modelcontextprotocol/sdk` is worth the dependency tradeoff.
-
-Any future write-capable MCP surface must preserve explicit operator approval for external side effects rather than bypass it: no runtime spawning, network/credential access, commit, push, PR, merge, publish, release, deploy, or external-production side effect through MCP without authorization. The retired `osc work` controller is historical design context, not a prerequisite for using the maintained read tools.
-
-See [`docs/decisions/2026-05-29-mcp-integration-surface-posture.md`](decisions/2026-05-29-mcp-integration-surface-posture.md).
+Pin `open-scaffold@0.37.0` (`npm install --global open-scaffold@0.37.0`). See [`STABILITY.md`](STABILITY.md).

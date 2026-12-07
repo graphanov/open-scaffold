@@ -5,9 +5,9 @@
 //   notify = ["node", "/absolute/path/to/open-scaffold/examples/hooks/codex-notify.mjs"]
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -22,8 +22,10 @@ try {
   process.exit(0);
 }
 
+if (!event || typeof event !== 'object' || Array.isArray(event)) process.exit(0);
+
 // Only act on turn-complete / end-style events; ignore the rest.
-if (event.type && !/turn-complete|complete|end/.test(event.type)) process.exit(0);
+if (typeof event.type === 'string' && event.type && !/turn-complete|complete|end/.test(event.type)) process.exit(0);
 
 function nestedString(source, keys) {
   if (!source || typeof source !== 'object') return null;
@@ -69,8 +71,43 @@ const codexHome = configuredCodexHome || join(homedir(), '.codex');
 const rollout = findRolloutByThreadId(join(codexHome, 'sessions'), threadId);
 if (!rollout) process.exit(0);
 
+function findOscRoot(start) {
+  let current = resolve(start);
+  while (true) {
+    if (isDirectory(join(current, '.osc'))) return current;
+    if (existsSync(join(current, '.git'))) return null;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function isDestinationIgnored(oscRoot, targetRelPath) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', LANG: 'C' };
+  const inside = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: oscRoot, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!inside.error && inside.status === 0 && inside.stdout.trim() === 'true') {
+    // Omit --no-index so already-tracked files matching an ignore rule are NOT treated as safely ignorable.
+    const ignored = spawnSync('git', ['check-ignore', '-q', '--', targetRelPath], { cwd: oscRoot, env, stdio: 'ignore' });
+    return !ignored.error && ignored.status === 0;
+  }
+  const confirmedNotGit = !inside.error && inside.status === 128 && /not a git repository/i.test(inside.stderr ?? '');
+  if (!confirmedNotGit) return false;
+  try {
+    const ignoreFile = join(oscRoot, '.osc', '.gitignore');
+    return existsSync(ignoreFile) && /^\s*state\/\s*$/m.test(readFileSync(ignoreFile, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
 const eventCwd = nestedString(event, ['cwd', 'workdir', 'working_directory', 'workingDirectory']);
-const captureCwd = eventCwd && isDirectory(eventCwd) ? eventCwd : process.cwd();
+const captureStart = eventCwd && isDirectory(eventCwd) ? eventCwd : process.cwd();
+const oscRoot = findOscRoot(captureStart);
+// Never drop an unignored ambient-record.json into an unrelated project or an .osc/ without state/ ignored.
+if (!oscRoot) process.exit(0);
+const derivedRunId = basename(rollout || 'session').replace(/\.jsonl$/i, '') || 'session';
+const safeRunId = derivedRunId.replace(/[^A-Za-z0-9._-]/g, '_') || 'session';
+if (!isDestinationIgnored(oscRoot, `.osc/state/ambient/${safeRunId}.json`)) process.exit(0);
 
 const cliArgs = existsSync(distCli)
   ? [distCli]
@@ -84,7 +121,8 @@ spawnSync(process.execPath, [
   'capture',
   '--from', 'codex',
   '--transcript', rollout,
+  '--repo', oscRoot,
   '--hook-safe',
-], { stdio: 'ignore', timeout: 30_000, cwd: captureCwd });
+], { stdio: 'ignore', timeout: 30_000, cwd: oscRoot });
 
 process.exit(0);

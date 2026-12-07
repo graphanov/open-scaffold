@@ -1,43 +1,20 @@
 ## Summary
 
-<!-- What changed, in human language? -->
-
-## Task / Run Trace
-
-- Task ID / issue:
-- Run ID:
-- Plan/spec:
-- Source refs:
-
-## Execution
-
-- Executor lane: <!-- human | plain-agent | omc-claude | omx-codex | other -->
-- Harness skill: <!-- /ralplan, $ralplan, /ralph, $ultrawork, none -->
-- Branch/worktree:
-- Operator surface: <!-- Discord, Slack, Telegram, GitHub comments, CLI, none -->
+<!-- What changed, in plain English? -->
 
 ## Verification
 
-- [ ] `npm run osc -- verify`
-- [ ] `./verify.sh --standard`
-- [ ] `npm test`
 - [ ] `npm run build`
+- [ ] `npm test`
+- [ ] `npm run osc -- scan`
 - [ ] `git diff --check`
-
-## Evidence
-
-- Run packet:
-- Logs/artifacts:
-- Screenshots/demo:
-- Release/evidence note:
 
 ## Review Gates
 
-- [ ] Codex review requested or triggered
-- [ ] CI green, or failures classified as external/infrastructure
-- [ ] Human approval captured where required
-- [ ] No commit/push/merge policy violations
+- [ ] Independent review completed (e.g., Codex review)
+- [ ] CI green (Linux build/test + Windows Gear 1 smoke)
+- [ ] Human approval captured before merge, npm publish, or GitHub Release
 
 ## Notes for reviewers
 
-<!-- Anything reviewers should know: intentionally skipped checks, infra blockers, follow-up issues, known risks. -->
+<!-- Anything reviewers should know: intentionally skipped checks, risks, or follow-ups. -->

@@ -1,166 +1,91 @@
 # Start Here
 
-The single first action for a developer or AI agent entering this repository cold.
+Open Scaffold helps developers who code with AI keep honest shift notes and local test receipts right inside `.osc/`. No database, no cloud account, no daemon — just small plain-text files.
 
-## What is Open Scaffold?
+## Install
 
-Open Scaffold keeps a repo-native work record for AI-assisted work — goal, plan, attempts, evidence, approvals, lessons — as git-tracked, observed-fact files, and turns it into three things: a handoff packet (`osc handoff`) so a fresh session, a smaller model, or a person resumes from truth instead of inventing history; review (`osc review`, with `osc analyze` as a synonym) and a gate (`osc gate`) so cheap or locally-hosted models can judge recorded work and authorize or block the next attempt. It never runs or disciplines your workflow — you work however you already work; the record accumulates around it.
-
-Current readiness boundary: Open Scaffold is a pre-1.0 repo record layer. A generated skeleton or passing structural check does not prove that the implementation works, meets a compliance standard, or is ready for production. Record project-specific checks and their actual results. [`PROOF_HARNESS.md`](PROOF_HARNESS.md) and [`STABILITY.md`](STABILITY.md) provide optional background on proof and maturity.
-
-## Install the CLI
-
-You need Node.js 24 or newer and npm (the package also supports Node 20.19+ and 22.12+ within those release lines). Install the CLI once, pinned to the reviewed release:
+Install once, pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.37.0
-osc --help
+npm install --global open-scaffold@0.40.0
 ```
 
-Pin the same reviewed package version whenever you reinstall or upgrade so every session runs a version you chose.
+If you prefer not to install globally, run the exact pinned version with `npx open-scaffold@0.40.0 <command>`.
 
-On macOS or Linux, you can install OSC just for your account. Choose a folder where your account can install and run programs. Add its `bin` directory to your shell path.
-
-```sh
-npm install --global --prefix "$HOME/.local" open-scaffold@0.37.0
-export PATH="$HOME/.local/bin:$PATH"
-osc --version
-```
-
-Add the `export` line to your shell profile to keep it for future sessions. For an offline install, use a reviewed package file in place of the package name and add `--offline`. Both `osc` and `osc-mcp` run from that same installation.
-
-You can also run `npx open-scaffold@0.37.0 <command>`. Use that same prefix wherever the instructions say `osc`. The first use needs access to the package if it is missing from the npm cache.
-
-## The one first action
-
-From the root of the repo you want to scaffold:
+## Set up a project (30 seconds)
 
 ```bash
-osc first-run
+cd ./my-project
+osc init
 ```
 
-Three guided questions produce the minimum work record — `MISSION.md`, one active plan with acceptance criteria, an evidence skeleton — and print the commands to run next. The command writes local scaffold files; fetching the npm package may need network access. No GitHub account, remote document reading, or agent runtime is required. If existing scaffold-owned files conflict, preserve them and review the reported conflicts before initialization.
+`osc init` asks two questions:
+1. Whether to add a short Open Scaffold block to `AGENTS.md`, `CLAUDE.md`, or neither (if the file already exists, your existing rules stay untouched).
+2. Whether to install `SKILL.md` for your user profile (`~/.agents/skills`) or this repository (`.agents/skills`).
 
-In this source checkout, first-run refuses symlinked record paths, including dangling links, in `MISSION.md`, `.osc` plan/release directories, same-slug staged plans, and the selected evidence note before reading record content or writing files. It also refuses wrong-type record components. The error names the offending repository-relative path. Review and replace the linked path with a regular local file or directory, preserving any needed content, then rerun first-run. Existing selected repository-root aliases remain supported; descendant record links are refused even when they point inside the repository. These static checks and guarded writes do not establish transactions or race-free access, arbitrary-ancestor traversal defense above the selected root, or hardlink safety. Native Windows symlink behavior requires separate qualification. The separately published npm package, including installed versions, has not been qualified for this refusal behavior; see issue #315.
+Inside your repo, it creates only 3 files:
+- `.osc/.gitignore` — keeps ephemeral local test receipts and captured session logs out of Git.
+- `.osc/context.md` — 5–15 lines of stable project context and hard rules.
+- `.osc/handover.md` — shift note for `main` / `master`.
 
-Handoff-generated scaffold commands use bare `osc`, such as `osc plan validate <slug> --strict`. Project-authored verification commands remain unchanged; review their prerequisites separately.
+## Everyday scenarios
 
-Review the generated mission and plan before their first commit. Fill or refine the new plan's goal, files, criteria, and verification steps while it is an uncommitted draft. The first-run plan starts as a small structural exercise; its evidence skeleton needs real results. After the plan is committed, changes to its intended work belong in an amendment.
+### 1. Switching between AI tools or fresh chats
 
-From there, the working grammar is the lifecycle helpers (`osc plan new`, `osc evidence new`, `osc amend`, `osc close`) plus the three-command front door:
+Before closing a session in Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
-osc handoff --plan <slug>  # pin the work being resumed
-osc review <loop-dir>    # review recorded attempts
-osc gate <loop-dir>      # authorize or block the next attempt
+osc handover \
+  --state "Finished retry middleware for expired tokens" \
+  --decision "Retry once on 401 with 200ms jitter" \
+  --dead-end "Global lock caused deadlock when two requests refreshed together" \
+  --next "Add unit test for concurrent 401 refresh"
 ```
 
-Review/gate loops are optional for the first handoff. For a new review/gate loop, create `<loop-dir>` first with `osc evolve init .osc/plans/active/<plan>.md --out .osc/evolution/<loop-id>`.
-
-## Your first session-to-session handoff
-
-Use the exact slug created by `first-run` in place of `<slug>` below.
-
-1. Validate the new plan: `osc plan validate <slug> --strict`.
-2. Preview its handoff: `osc handoff --plan <slug>`. Confirm that the goal and criteria match the work you intended.
-3. Do one bounded piece of work. Run its verification commands and add the actual results to the generated `.osc/releases/<date>-<slug>.md` evidence note. Record remaining work, questions, and the next action there. A failed or skipped check belongs in the record too. For each verified criterion, mark its checkbox complete and append ` | Evidence: .osc/releases/<date>-<slug>.md`, preserving the original criterion wording.
-4. Run `osc verify` and `./verify.sh --standard`. These check the record's structure; use the project's own tests or review to check the work itself.
-5. Review the diff and preserve the local work record in git according to the project's process. Keep the plan active when work remains. For scope changes, use `osc amend <slug> --message "<what changed>"` and fill the new amendment before committing.
-
-Start the next session in the same repo with:
+When you open a fresh chat (in the same tool or a different one):
 
 ```bash
-osc handoff --plan <slug>
-osc trace <slug>
+osc handoff
 ```
 
-Read the selected plan, its amendments in order, and the latest evidence note before continuing. Pinning `--plan` matters when several workers have active plans. The packet summarizes recorded state; the next reader should verify the evidence behind completion claims.
+The new session immediately reads your `.osc/context.md` constraints, the last 4 decisions and dead ends (with a count of any older ones), live Git branch/diff info, and recent local test receipts — without scanning half the repo.
 
-When all criteria are met and real evidence is recorded, record the actual review/approval decision and its rationale in the evidence note's `approval.status` and `approval.rationale` fields. Close with `osc close <slug> --message "<what shipped>"`, then update the evidence note's Plan reference to `.osc/plans/done/<slug>.md`. Evidence-chain verification applies **after** closure: `osc verify --evidence-chain --plan <slug> --strict`. Its strict checks require completed checkboxes, linked evidence for each criterion, and a close decision, not just a generated skeleton; it remains a structural check and does not decide approval for you.
+### 2. Slow test suites (skipping redundant reruns safely)
 
-## See the core trick before adopting
-
-Zero-context resume is the point. Explore [`../examples/resume-demo/`](../examples/resume-demo/) — a committed mid-flight project snapshot: one active plan with unchecked acceptance criteria, one amendment, one closed slice, and an evidence note. Everything a fresh agent needs to continue bounded work without any chat history. The narrated path is [`RESUME_WALKTHROUGH.md`](RESUME_WALKTHROUGH.md).
-
-From an Open Scaffold source checkout, compare two recorded attempts:
+Run your test or build command through `osc check`:
 
 ```bash
-osc compare \
-  examples/attempt-compare/attempt-a \
-  examples/attempt-compare/attempt-b
+osc check -- npm test
 ```
 
-Those example paths belong to the source checkout. A downstream project initialized with the minimum tier does not contain them.
+Open Scaffold records the real exit code and two Git-visible snapshots under gitignored `.osc/state/checks/`:
+- One hash of the **full working tree**.
+- One hash of **everything outside your active shift note**.
 
-## Where to go next
-
-| I want to… | Go to |
-|---|---|
-| Understand the mission and goals | [`MISSION.md`](../MISSION.md) |
-| Learn the review-and-gate loop | [`EVOLUTION_LOOP.md`](EVOLUTION_LOOP.md) |
-| Connect an MCP-capable coding agent | [`MCP.md`](MCP.md) |
-| See the current workflow map | [`WORKFLOW.md`](WORKFLOW.md) |
-| Understand runtime/execution boundaries | [`TRUST_BOUNDARIES.md`](TRUST_BOUNDARIES.md) and [`RUNTIME_BINDING_CONTRACT.md`](RUNTIME_BINDING_CONTRACT.md) |
-| Check what is stable vs experimental | [`STABILITY.md`](STABILITY.md) |
-| Understand the version story | [`STABILITY.md#release-status`](STABILITY.md#release-status) |
-| Look up unfamiliar terms | [`GLOSSARY.md`](GLOSSARY.md) |
-| Read the system boundary map | [`OPEN_SCAFFOLD_SYSTEM.md`](OPEN_SCAFFOLD_SYSTEM.md) |
-
-## Why this exists
-
-AI-assisted work often dissolves into chat logs, terminal sessions, and PR comments. Weeks later, nobody can reconstruct what was asked, what changed, what was verified, or who approved it.
-
-Open Scaffold makes the repository the shared memory:
+If `npm test` passes and you then update your shift note with `osc handover`, the next session's `osc handoff` prints:
 
 ```text
-MISSION.md
-  -> .osc/plans/...
-  -> .osc/runs/<run_id>/run.json or amendment
-  -> verification
-  -> .osc/releases/...
-  -> next slice
+Last local run: PASS (`npm test`, cwd=., 2026-...) | Git-visible snapshot: differs only at handover path (.osc/shifts/feat-auth-....md)
 ```
 
-The scaffold helps when losing context is expensive: multi-session AI work, client delivery, audit-sensitive handoffs, and multi-agent review. It is overkill for disposable one-off scripts or clean single-session tasks.
+Because only the shift note changed, a fresh session can safely skip rerunning `npm test` (which doesn't read shift notes), while still rerunning any check that inspects docs or whenever real code changes (`Git-visible snapshot: changed`).
 
-## Adopt the minimum scaffold
+**Honest boundary:** Receipts apply only to the **same local checkout** and **Git-visible files**. Gitignored files (`.env`, local caches) and test runs executed outside `osc check` are not observed.
 
-Greenfield:
+### 3. Parallel branches without merge conflicts
+
+On `main` or `master`, `osc handover` writes `.osc/handover.md`. On any feature branch (for example `feat/payments-reversal`), it automatically writes `.osc/shifts/feat-payments-reversal-<hash>.md`. Two branches or teammates working in parallel never fight over one shared handover file.
+
+### 4. Quick workspace check
 
 ```bash
-osc init --tier min --target <repo>
-# or: --tier standard / --tier max
+osc status
 ```
 
-Brownfield:
+Shows whether `.osc/` is initialized, which shift note applies to your current branch, live Git status, how many local checks are fresh vs. stale, and how many captured session records exist locally.
 
-```bash
-osc init --from-existing --tier min --target .
-```
+## Optional extras
 
-Source checkout fallback:
-
-```bash
-cd <open-scaffold-source-checkout>
-npm install
-npm run build
-node dist/cli.js init --tier min --target <repo>
-```
-
-Minimum loop:
-
-1. Define `MISSION.md`.
-2. Create one active plan with acceptance criteria and verification: `osc plan new <slug> --stage active`. Fill the generated draft before its first commit. If neither the CLI nor a supported shell helper can create a plan, copy `.osc/plans/handoff-template.md` into `.osc/plans/active/<slug>.md` and preserve its schema as the manual fallback.
-3. Execute the slice and run project checks plus `./verify.sh --standard`.
-4. Record evidence with `osc evidence new <slug>`, then fill the generated note with verified outcomes.
-5. Amend when learning changes committed intent with `osc amend <slug> --message "<what changed>"`; close when verified with `osc close <slug> --message "<what shipped>"`. If the CLI is unavailable, use `./amend.sh <slug>` or `./close.sh <slug> --message "<what shipped>"` when shipped in the repo. The minimum tier has `close.sh`; the standard/max tiers also have `amend.sh`.
-
-CLI helpers come first, supported shell helpers next, and schema-preserving manual records only when neither is available for the operation. Manual fallback must preserve numbering, stage folders, amendment sequence, and changelog links. Supported lifecycle helpers may update Status and stage. Factual checklist completion and reserved ` | Evidence: <reference-only-list>` suffixes may be updated while preserving criterion wording; committed goal, scope, and criteria changes require amendments. Record detailed progress and unfinished work in evidence notes.
-
-First-user checklist:
-
-- `MISSION.md` is project-specific.
-- `.osc/plans/active/` has one current plan before work starts.
-- `.osc/plans/done/` does not contain unrelated maintainer history.
-- `.osc/releases/` contains only downstream evidence or clearly labeled examples.
-- `./verify.sh --standard` passes.
+- **Offline session-history review:** See [`CAPTURE.md`](CAPTURE.md) to passively extract start/end times, tool counts, and touched files from Claude Code or Codex logs for postmortem or audit review.
+- **Locked-down / no-shell AI hosts:** See [`MCP.md`](MCP.md) to expose the 3 read-only MCP tools (`get_handoff`, `get_shift`, `get_status`).
+- **Upgrading from `v0.37.0`?** See [`STABILITY.md`](STABILITY.md) for the retired-command list and how to stay pinned on `open-scaffold@0.37.0`.
