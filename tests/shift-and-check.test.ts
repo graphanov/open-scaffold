@@ -980,6 +980,16 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const afterFail = compileResume(repo2);
     expect(afterFail.summary.next_bounded_action).toContain('Fix and re-run failed check');
     expect(afterFail.summary.next_commands[0]).toContain('osc check -- node -e');
+    // Updating only the handover note does NOT resolve a failing check: keep failed replay actionable with and without Next Step
+    writeShiftHandover(repo2, { state: 'Documented failing check in handover' });
+    expect(evaluateCheckReceipts(repo2)[0]?.snapshot_status).toBe('handover_only_changed');
+    const afterFailHandoverOnly = compileResume(repo2);
+    expect(afterFailHandoverOnly.summary.next_bounded_action).toContain('Fix and re-run failed check');
+    expect(afterFailHandoverOnly.summary.next_commands[0]).toContain('osc check -- node -e');
+    writeShiftHandover(repo2, { nextStep: 'Patch failing assertion before merge' });
+    const afterFailWithNext = compileResume(repo2);
+    expect(afterFailWithNext.summary.next_bounded_action).toBe('Patch failing assertion before merge');
+    expect(afterFailWithNext.summary.next_commands[0]).toContain('osc check -- node -e');
 
     // Gear 2 pending gate takes precedence over Gear 1 shift handover
     execFileSync(tsx, [cli, 'plan', 'new', '099-gate-precedence', '--stage', 'active'], { cwd: repo2, encoding: 'utf8' });

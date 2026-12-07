@@ -414,8 +414,9 @@ function deriveNextAction(input: {
       const cdRel = posix.relative(posix.resolve('/', input.callerRelCwd || '.'), posix.resolve('/', check.cwd || '.'));
       return cdRel && cdRel !== '.' ? `(cd ${quoteArg(cdRel)} && ${checkCmd})` : checkCmd;
     };
+    const isActiveFailure = (item: EvaluatedCheckReceipt) => item.status === 'fail' && ['unchanged', 'handover_only_changed'].includes(item.snapshot_status);
     const attentionChecks = input.observedChecks.filter(
-      (item) => ['changed', 'head_moved', 'mutated_during_run'].includes(item.snapshot_status) || (item.status === 'fail' && item.snapshot_status === 'unchanged'),
+      (item) => ['changed', 'head_moved', 'mutated_during_run'].includes(item.snapshot_status) || isActiveFailure(item),
     );
     const rerunCommands = [...new Set(attentionChecks.slice(0, 2).map(replayCheck))];
     if (input.shiftHandover.sections.next_step) {
@@ -428,7 +429,7 @@ function deriveNextAction(input: {
     if (attentionChecks.length > 0) {
       const first = attentionChecks[0];
       const cwdHint = first.cwd && first.cwd !== '.' ? ` (in ${first.cwd})` : '';
-      const msg = first.status === 'fail' && first.snapshot_status === 'unchanged'
+      const msg = isActiveFailure(first)
         ? `Fix and re-run failed check (${first.command}${cwdHint}: exit ${first.exit_code}) before handing off.`
         : `Re-run verification check (${first.command}${cwdHint}: ${first.stale_reason ?? 'Git-visible snapshot changed'}) if its inputs changed.`;
       return nextAction(msg, ...rerunCommands, `${command} handover`);
