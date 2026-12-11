@@ -7,10 +7,10 @@ Open Scaffold helps developers who code with AI keep honest shift notes and loca
 Install once, pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.40.0
+npm install --global open-scaffold@0.41.0
 ```
 
-If you prefer not to install globally, run the exact pinned version with `npx open-scaffold@0.40.0 <command>`.
+If you prefer not to install globally, run the exact pinned version with `npx open-scaffold@0.41.0 <command>`.
 
 ## Set up a project (30 seconds)
 

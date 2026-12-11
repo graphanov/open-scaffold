@@ -36,10 +36,10 @@ Keep decisions, dead ends, next steps, and verified local test receipts in plain
 Install once pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.40.0
+npm install --global open-scaffold@0.41.0
 ```
 
-If you cannot install globally, prefix commands with `npx open-scaffold@0.40.0` (for example `npx open-scaffold@0.40.0 handoff`). Pin the exact version across sessions; never use unpinned `npx` or `@latest`.
+If you cannot install globally, prefix commands with `npx open-scaffold@0.41.0` (for example `npx open-scaffold@0.41.0 handoff`). Pin the exact version across sessions; never use unpinned `npx` or `@latest`.
 
 ## Core commands
 

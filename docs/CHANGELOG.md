@@ -2,9 +2,19 @@
 
 This is a curated human-readable changelog. For live package truth, check npm (`npm view open-scaffold version dist-tags --json`). For live release truth, check GitHub Releases.
 
+## v0.41.0 — Local receipt and file-write hardening
+
+Status: prepared on branch `chore/v041-hardening` from `main` @ `e970ce0`.
+
+Highlights:
+
+- **Reject Git-tracked check receipts (`src/shift.ts`, `src/resume.ts`, `src/cli.ts`):** `evaluateCheckReceipts` now verifies `.osc/state/checks/` entries against `git ls-files --cached` (at repo root and in monorepo subdirectories) and skips any receipt tracked in Git, failing closed on nested Git links or Git lookup errors. `osc handoff` surfaces an explicit warning and `osc status` reports `tracked_skipped` when tracked receipts are ignored; MCP `get_handoff`, `get_shift`, and `get_status` enforce the same boundary automatically.
+- **Non-following file writes across `osc init` and `osc handover` (`src/path-safety.ts`, `src/init.ts`, `src/shift.ts`):** adds shared `writeFileNoFollow` (`O_NOFOLLOW` on POSIX) and applies it across scaffold, instruction-file, skill-file, shift-handover, and `.osc/.gitignore` writes, with pre- and post-write symlink checks including dangling-symlink detection during `osc init --dry-run`.
+- **Version sync (`0.41.0`):** updates pinned CLI install references in `README.md`, `SKILL.md`, `docs/START_HERE.md`, `docs/MCP.md`, `docs/STABILITY.md`, and `docs/index.html` to `0.41.0`.
+
 ## v0.40.0 — Small, sharp, and honest (evidence-driven breaking cleanup)
 
-Status: prepared on branch `feat/v040-small-sharp-honest` from `main` @ `06a2059` (awaiting review, owner merge, and publication).
+Status: published to [npm as `open-scaffold@0.40.0`](https://www.npmjs.com/package/open-scaffold/v/0.40.0) and [GitHub Release `v0.40.0`](https://github.com/graphanov/open-scaffold/releases/tag/v0.40.0) from merged commit `e970ce044c7547b302b1f42d51b247dc7661384b` (PR #338; [trusted publishing run 47906728345](https://github.com/graphanov/open-scaffold/actions/runs/47906728345), transparency log `4288553496`).
 
 Breaking removals (based on the 22-session `v0.37.0` enterprise trial in `docs/PROOF_HARNESS.md`):
 

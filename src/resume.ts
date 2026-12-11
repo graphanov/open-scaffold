@@ -97,6 +97,7 @@ export interface WorkspaceStatus {
     changed: number;
     unknown: number;
     damaged_skipped?: number;
+    tracked_skipped?: number;
     latest: Array<{
       command: string;
       cwd: string;
@@ -421,7 +422,7 @@ function formatSnapshotLabel(check: EvaluatedCheckReceipt): string {
   return `changed (${check.stale_reason ?? check.snapshot_status})`;
 }
 
-function renderShiftAndProof(summary: ResumeSummary, checkDiagnostics: string[] = []): string[] {
+function renderShiftAndProof(summary: ResumeSummary, checkDiagnostics: string[] = [], trackedDiagnostics: string[] = []): string[] {
   const lines: string[] = [];
   const shift = summary.shift_handover;
   if (shift.present) {
@@ -463,6 +464,9 @@ function renderShiftAndProof(summary: ResumeSummary, checkDiagnostics: string[] 
     if (checkDiagnostics.length > 0) {
       lines.push(`Warning: skipped ${checkDiagnostics.length} damaged check receipt(s) under .osc/state/checks/.`);
     }
+    if (trackedDiagnostics.length > 0) {
+      lines.push(`Warning: ignored ${trackedDiagnostics.length} Git-tracked check receipt(s) under .osc/state/checks/ (receipts must be untracked local files).`);
+    }
     lines.push('');
   }
   return lines;
@@ -482,13 +486,13 @@ function finishPacket(lines: string[]): string {
 
 function renderPacket(
   summary: ResumeSummary,
-  extras: { contextText: string; ambientMode: 'full' | 'brief' | 'none'; checkDiagnostics?: string[] },
+  extras: { contextText: string; ambientMode: 'full' | 'brief' | 'none'; checkDiagnostics?: string[]; trackedDiagnostics?: string[] },
 ): string {
   const lines = ['# Handoff Packet', '', `Status: ${summary.status}`, ''];
   if (extras.contextText) {
     lines.push(`## Project context (${summary.context.path ?? '.osc/context.md'})`, '', extras.contextText, '');
   }
-  lines.push(...renderShiftAndProof(summary, extras.checkDiagnostics));
+  lines.push(...renderShiftAndProof(summary, extras.checkDiagnostics, extras.trackedDiagnostics));
   lines.push(...renderAmbientCapture(summary, extras.ambientMode));
   return finishPacket([...lines, ...nextActionLines(summary.next_bounded_action, summary.next_commands.slice(0, 4))]);
 }
@@ -522,7 +526,7 @@ function appendFittingCommands(commands: string[], extras: string[], render: () 
   }
 }
 
-function renderCompactPacket(summary: ResumeSummary, maxChars: number, contextText = '', checkDiagnostics: string[] = []): string {
+function renderCompactPacket(summary: ResumeSummary, maxChars: number, contextText = '', checkDiagnostics: string[] = [], trackedDiagnostics: string[] = []): string {
   const shift = summary.shift_handover;
   const contextPath = summary.context.path;
   const readPaths = [
@@ -540,6 +544,9 @@ function renderCompactPacket(summary: ResumeSummary, maxChars: number, contextTe
   }
   if (checkDiagnostics.length > 0) {
     header.push(`Warning: skipped ${checkDiagnostics.length} damaged check receipt(s) under .osc/state/checks/.`, '');
+  }
+  if (trackedDiagnostics.length > 0) {
+    header.push(`Warning: ignored ${trackedDiagnostics.length} Git-tracked check receipt(s) under .osc/state/checks/ (receipts must be untracked local files).`, '');
   }
   const commands = summary.next_commands.slice(0, 1);
   let action = summary.next_bounded_action;
@@ -577,7 +584,10 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
   const observedGit = observeGitState(root);
   const shiftHandover = readShiftHandover(root, undefined, observedGit);
   const checkDiagnostics: string[] = [];
-  const observedChecks = initialized || shiftHandover.present ? evaluateCheckReceipts(root, observedGit, { diagnostics: checkDiagnostics }) : [];
+  const trackedDiagnostics: string[] = [];
+  const observedChecks = initialized || shiftHandover.present
+    ? evaluateCheckReceipts(root, observedGit, { diagnostics: checkDiagnostics, trackedDiagnostics })
+    : [];
   const ambient = compileAmbientCapture(root, options.ambientSession);
 
   const rawRelCaller = options.callerCwd ? relative(tryRealpath(root), tryRealpath(options.callerCwd)) : '.';
@@ -610,14 +620,14 @@ export function compileResume(root = process.cwd(), options: ResumeOptions = {})
     },
   };
 
-  let packet = renderPacket(summary, { contextText: context.text, ambientMode: 'full', checkDiagnostics });
-  if (packet.length > maxChars) packet = renderPacket(summary, { contextText: context.text, ambientMode: 'brief', checkDiagnostics });
-  if (packet.length > maxChars) packet = renderPacket(summary, { contextText: context.text, ambientMode: 'none', checkDiagnostics });
+  let packet = renderPacket(summary, { contextText: context.text, ambientMode: 'full', checkDiagnostics, trackedDiagnostics });
+  if (packet.length > maxChars) packet = renderPacket(summary, { contextText: context.text, ambientMode: 'brief', checkDiagnostics, trackedDiagnostics });
+  if (packet.length > maxChars) packet = renderPacket(summary, { contextText: context.text, ambientMode: 'none', checkDiagnostics, trackedDiagnostics });
   if (packet.length > maxChars) {
     const boundedContext = context.text.length <= 360 ? context.text : `${context.text.slice(0, 359).trimEnd()}…`;
-    packet = renderPacket(trimSummaryForPacket(summary, 110, 160), { contextText: boundedContext, ambientMode: 'none', checkDiagnostics });
+    packet = renderPacket(trimSummaryForPacket(summary, 110, 160), { contextText: boundedContext, ambientMode: 'none', checkDiagnostics, trackedDiagnostics });
   }
-  if (packet.length > maxChars) packet = renderCompactPacket(summary, maxChars, context.text, checkDiagnostics);
+  if (packet.length > maxChars) packet = renderCompactPacket(summary, maxChars, context.text, checkDiagnostics, trackedDiagnostics);
 
   return { summary, packet };
 }
@@ -629,7 +639,10 @@ export function getWorkspaceStatus(root = process.cwd()): WorkspaceStatus {
   const observedGit = observeGitState(absRoot);
   const shift = readShiftHandover(absRoot, undefined, observedGit);
   const checkDiagnostics: string[] = [];
-  const checks = initialized || shift.present ? evaluateCheckReceipts(absRoot, observedGit, { limit: Infinity, diagnostics: checkDiagnostics }) : [];
+  const trackedDiagnostics: string[] = [];
+  const checks = initialized || shift.present
+    ? evaluateCheckReceipts(absRoot, observedGit, { limit: Infinity, diagnostics: checkDiagnostics, trackedDiagnostics })
+    : [];
   const ambientCount = listAmbientFiles(absRoot).length;
 
   let passing = 0;
@@ -677,6 +690,7 @@ export function getWorkspaceStatus(root = process.cwd()): WorkspaceStatus {
       changed,
       unknown,
       ...(checkDiagnostics.length > 0 ? { damaged_skipped: checkDiagnostics.length } : {}),
+      ...(trackedDiagnostics.length > 0 ? { tracked_skipped: trackedDiagnostics.length } : {}),
       latest: checks.slice(0, 4).map((c) => ({
         command: c.command,
         cwd: c.cwd,

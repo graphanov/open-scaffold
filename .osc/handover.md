@@ -2,27 +2,25 @@
 
 ## State
 
-Shipped `open-scaffold` v0.40.0 ("small, sharp, and honest") from `main` @ `06a2059`. Maintained TypeScript trimmed by 60.6% from 18,744 lines across 43 files to 7,383 lines across 13 files.
+Shipped `open-scaffold` v0.41.0 (local receipt and file-write hardening) from `main` @ `e970ce0`. Maintained TypeScript is 7,433 lines across 13 files.
 
 ## Decisions
 
-- Cut all 24 frozen legacy files (9,221 lines) and all 5 Gear 2 plan/amendment/evidence modules (2,094 lines), plus superseded `src/handoff.ts`, 5 retired GitHub workflows, root shell scripts, `python/`, and `.devcontainer/`.
-- Kept and hardened Gear 1 branch-aware shift handovers (`osc init`, `osc handover`/`osc note`, `osc handoff`/`osc resume`, `osc status`), dual-fingerprint `osc check` receipts, and `osc scan` (renamed from `osc doctor --check secret-scan`).
-- Shrunk MCP strictly to the 3 read-only Gear 1 tools (`get_handoff` compact <= 6,000 wire bytes by default, `get_shift` with off-branch/detached/non-Git check isolation, and `get_status`) for locked-down / no-shell AI hosts.
-- Kept passive `osc capture` strictly for offline session-history/audit review and fixed Codex 0.146 `custom_tool_call` parsing in `src/capture.ts`.
-- Rewrote `README.md`, `SKILL.md`, mirrored `AGENTS.md`/`CLAUDE.md`, and the 8 surviving `docs/` files in plain English with a clear migration pointer to `open-scaffold@0.37.0`.
+- Hardened `evaluateCheckReceipts` (`src/shift.ts`) to ignore any Git-tracked receipt under `.osc/state/checks/` (root and monorepo subdirectories, failing closed on nested Git links or lookup errors), surfaced explicit warnings in `osc handoff` and `tracked_skipped` in `osc status`, and preserved the same boundary across MCP `get_handoff`, `get_shift`, and `get_status`.
+- Added shared `writeFileNoFollow` (`O_NOFOLLOW` on POSIX) in `src/path-safety.ts` and switched `src/init.ts` and `src/shift.ts` writes (scaffold files, instruction files, skill files, shift handovers, and `.osc/.gitignore`) to non-following file writes with dangling-symlink checks in `osc init --dry-run`.
+- Bumped package version and pinned CLI install references across `README.md`, `SKILL.md`, `docs/`, and `docs/CHANGELOG.md` to `0.41.0`.
 
 ## Dead Ends
 
-- Formal plans, amendments, and evidence chains added +69% total author+review time with zero extra review defects caught versus plain Git + Markdown in the 22-session v0.37.0 enterprise trial.
+- None.
 
 ## Verified
 
 - `npm run build` passed.
-- `npm test` (16 test files, 222 tests, including packed npm newcomer E2E, Codex 0.146 regressions, and multi-batch secret-scan regressions) passed.
+- `npm test` (16 test files, 224 tests) passed.
 - `node tests/native-windows-smoke.mjs` passed.
 - `npm run osc -- scan` passed.
 
 ## Next Step
 
-Await owner review, CI green on PR, human merge, npm publish, and GitHub Release for `v0.40.0`.
+Ready for routine `v0.41.0` release verification and follow-on maintenance.

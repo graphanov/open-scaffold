@@ -27,7 +27,7 @@ The server runs strictly over local `stdio`, makes zero network calls, never wri
 Install once pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.40.0
+npm install --global open-scaffold@0.41.0
 ```
 
 Run over `stdio`:

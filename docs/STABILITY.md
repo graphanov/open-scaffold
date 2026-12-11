@@ -1,10 +1,10 @@
 # Open Scaffold Stability & Migration Guide
 
-This page defines what is supported in `open-scaffold@0.40.0`, what was retired from `v0.37.0`, and the honest limits of the tool.
+This page defines what is supported in `open-scaffold@0.41.0`, what was retired from `v0.37.0`, and the honest limits of the tool.
 
 ## Short version
 
-Open Scaffold is **pre-1.0** (`v0.40.x`). Starting in `v0.40.0`, Open Scaffold is intentionally small and focused on four proven primitives:
+Open Scaffold is **pre-1.0** (`v0.41.x`). Starting in `v0.40.0`, Open Scaffold is intentionally small and focused on four proven primitives:
 
 1. **Clean 3-file setup:** `osc init`
 2. **Branch-aware shift notes & handoff:** `osc handover` / `osc note`, `osc handoff` / `osc resume`, `osc status`
@@ -13,7 +13,7 @@ Open Scaffold is **pre-1.0** (`v0.40.x`). Starting in `v0.40.0`, Open Scaffold i
 
 Everything else — formal plans, amendments, evidence chains, AI review/gate loops, chat webhooks, benchmarks, and runtime-packet generators — was **retired in `v0.40.0`** based on our 22-session enterprise trial ([`PROOF_HARNESS.md`](PROOF_HARNESS.md)).
 
-## Supported CLI surface (`v0.40.x`)
+## Supported CLI surface (`v0.41.x`)
 
 | Command | Role | Stability |
 | --- | --- | --- |
@@ -57,5 +57,5 @@ npx open-scaffold@0.37.0 <command>
 
 ## Versioning & release truth
 
-- Pre-1.0 line (`v0.40.x`). Historical `v1.0.x` packages remain immutable npm history from an early launch; a real `1.0.0` (or `2.0.0`) will wait until this lean core proves long-term stability.
+- Pre-1.0 line (`v0.41.x`). Historical `v1.0.x` packages remain immutable npm history from an early launch; a real `1.0.0` (or `2.0.0`) will wait until this lean core proves long-term stability.
 - Check live package truth via `npm view open-scaffold version dist-tags --json` and GitHub Releases. Humans approve and run npm publishing and GitHub releases.

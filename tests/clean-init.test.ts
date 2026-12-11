@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { initializeCleanScaffold, previewCleanInit } from '../src/init.js';
 import { callMcpTool } from '../src/mcp-tools.js';
+import { writeFileNoFollow } from '../src/path-safety.js';
 import { packageVersion } from '../src/version.js';
 
 const repoRoot = resolve(import.meta.dirname, '..');
@@ -278,5 +279,35 @@ describe('clean v0.40.0 osc init', () => {
     const fiveRes = initializeCleanScaffold({ target: fiveSpaceTarget, instructions: 'agents', skill: 'none' });
     expect(fiveRes.actions.find((a) => a.path === 'AGENTS.md')?.action).toBe('append-block');
     expect(readFileSync(join(fiveSpaceTarget, 'AGENTS.md'), 'utf8')).toContain(fiveSpaceAgents);
+  });
+
+  it('refuses symlinked destinations during dry-run, init writes, and direct O_NOFOLLOW writes', () => {
+    const outside = tempDir('osc-init-outside-');
+    const danglingTarget = join(outside, 'never-created.md');
+    const existingTarget = join(outside, 'keep-me.md');
+    writeFileSync(existingTarget, 'original outside content\n', 'utf8');
+
+    // Dangling symlink at AGENTS.md is refused in both dry-run and write modes
+    const target = tempDir('osc-init-dangling-');
+    symlinkSync(danglingTarget, join(target, 'AGENTS.md'));
+    expect(() => previewCleanInit({ target, instructions: 'agents', skill: 'none', dryRun: true })).toThrow(/symlinked path/i);
+    expect(() => initializeCleanScaffold({ target, instructions: 'agents', skill: 'none' })).toThrow(/symlinked path/i);
+    expect(existsSync(danglingTarget)).toBe(false);
+
+    // Symlinked SKILL.md under custom --skill-dir is refused without modifying outside target
+    const cleanTarget = tempDir('osc-init-skill-leaf-');
+    const skillRoot = tempDir('osc-init-skill-root-');
+    mkdirSync(join(skillRoot, 'open-scaffold'), { recursive: true });
+    symlinkSync(existingTarget, join(skillRoot, 'open-scaffold', 'SKILL.md'));
+    expect(() => initializeCleanScaffold({ target: cleanTarget, instructions: 'none', skill: 'user', skillDir: skillRoot })).toThrow(/symlinked path/i);
+    expect(readFileSync(existingTarget, 'utf8')).toBe('original outside content\n');
+
+    // Direct O_NOFOLLOW helper refuses writing through an existing symlink on POSIX
+    if (process.platform !== 'win32') {
+      const linkPath = join(cleanTarget, 'direct-link.md');
+      symlinkSync(existingTarget, linkPath);
+      expect(() => writeFileNoFollow(linkPath, 'overwritten', 'test file', 'direct-link.md')).toThrow(/must not be a symlink/i);
+      expect(readFileSync(existingTarget, 'utf8')).toBe('original outside content\n');
+    }
   });
 });
