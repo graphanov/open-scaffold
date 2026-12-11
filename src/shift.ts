@@ -1116,8 +1116,7 @@ export function writeShiftHandover(root: string, options: WriteShiftHandoverOpti
     if (options.nextStep !== undefined) output = patchTextSpan(output, ['next step', 'next steps', 'next'], 'Next Step', options.nextStep, eol);
   }
 
-  mkdirSync(dirname(target.absolutePath), { recursive: true });
-  writeFileSync(target.absolutePath, output, 'utf8');
+  writeFileUnder(absRoot, target.relativePath, output, 'shift handover');
 
   return {
     path: target.absolutePath,
@@ -1171,7 +1170,7 @@ function ensureOscStateIgnored(root: string): void {
   const current = existsSync(ignorePath) ? (isContained(root, ignorePath, 'file') ? readFileSync(ignorePath, 'utf8') : null) : '';
   if (current === null || /^\s*state\/\s*$/m.test(current)) return;
   assertScaffoldWriteDestination(root, ignorePath, 'file');
-  writeFileSync(ignorePath, current ? `${current.replace(/\s*$/, '')}\nstate/\n` : 'state/\n', 'utf8');
+  writeFileUnder(root, '.osc/.gitignore', current ? `${current.replace(/\s*$/, '')}\nstate/\n` : 'state/\n', 'osc gitignore');
 }
 
 function quoteWindowsCmdChunk(chunk: string): string {
@@ -1422,10 +1421,28 @@ function isValidCheckReceipt(value: unknown): value is CheckReceipt {
   );
 }
 
+function listTrackedCheckReceiptNames(root: string): Set<string> | null {
+  const budget: ObserveBudget = { deadlineAt: Date.now() + OBSERVE_DEADLINE_MS, remainingBytes: OBSERVE_MAX_BYTES, exceeded: false };
+  const res = runGitCmd(realPathSafe(root), ['ls-files', '-z', '--cached', '--', '.osc/state', '.osc/state/checks'], budget, true);
+  if (!res.ok) return null;
+  const tracked = new Set<string>();
+  const prefix = '.osc/state/checks/';
+  for (const raw of res.stdout.split('\0')) {
+    if (!raw) continue;
+    if (raw === '.osc/state' || raw === '.osc/state/checks') return null;
+    if (!raw.startsWith(prefix)) continue;
+    const leaf = raw.slice(prefix.length);
+    if (!leaf || leaf.includes('/')) continue;
+    tracked.add(leaf);
+    if (process.platform === 'win32' || process.platform === 'darwin') tracked.add(leaf.toLowerCase());
+  }
+  return tracked;
+}
+
 export function evaluateCheckReceipts(
   root: string,
   gitState?: ObservedGitState,
-  options?: { limit?: number; diagnostics?: string[] },
+  options?: { limit?: number; diagnostics?: string[]; trackedDiagnostics?: string[] },
 ): EvaluatedCheckReceipt[] {
   const absRoot = resolve(root);
   const checksDir = join(absRoot, '.osc', 'state', 'checks');
@@ -1434,9 +1451,16 @@ export function evaluateCheckReceipts(
   const currentGit = gitState ?? observeGitState(absRoot);
   if (currentGit.identity_ok === false) return [];
   const currentBranch = normalizeBranch(currentGit.branch);
+  const entries = readdirSync(checksDir).sort().filter((name) => name.endsWith('.json') && name !== 'latest.json');
+  if (entries.length === 0) return [];
+  const trackedNames = currentGit.is_git_repo ? listTrackedCheckReceiptNames(absRoot) : null;
+  if (currentGit.is_git_repo && trackedNames === null) return [];
   const receipts: CheckReceipt[] = [];
-  for (const name of readdirSync(checksDir).sort()) {
-    if (!name.endsWith('.json') || name === 'latest.json') continue;
+  for (const name of entries) {
+    if (trackedNames && (trackedNames.has(name) || ((process.platform === 'win32' || process.platform === 'darwin') && trackedNames.has(name.toLowerCase())))) {
+      options?.trackedDiagnostics?.push(`Skipped Git-tracked check receipt: ${name}`);
+      continue;
+    }
     const full = join(checksDir, name);
     if (!isContained(absRoot, full, 'file')) continue;
     try {

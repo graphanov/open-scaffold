@@ -1,9 +1,10 @@
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline/promises';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join, relative as relativePath, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeFileNoFollow } from './path-safety.js';
 import { packageVersion } from './version.js';
 
 export interface ExistingProjectDetection {
@@ -434,6 +435,7 @@ export function previewCleanInit(options: CleanInitOptions): CleanInitResult {
 
   for (const rel of ['.osc/.gitignore', '.osc/context.md', '.osc/handover.md'] as const) {
     const full = join(target, rel);
+    assertScaffoldWriteDestination(target, full, 'file');
     actions.push({
       path: rel,
       action: existsSync(full) ? 'keep-existing' : 'create',
@@ -444,10 +446,10 @@ export function previewCleanInit(options: CleanInitOptions): CleanInitResult {
   if (instructions !== 'none') {
     const fileName = instructions === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
     const full = join(target, fileName);
+    assertScaffoldWriteDestination(target, full, 'file');
     if (!existsSync(full)) {
       actions.push({ path: fileName, action: 'create', note: 'agent instructions file' });
     } else {
-      assertScaffoldWriteDestination(target, full, 'file');
       const text = readFileSync(full, 'utf8');
       const hasBlock = inspectManagedMarkers(text, fileName).status === 'valid';
       actions.push({
@@ -502,7 +504,9 @@ export function initializeCleanScaffold(options: CleanInitOptions): CleanInitRes
     assertScaffoldWriteDestination(target, dest, 'file');
     if (!existsSync(dest)) {
       mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, content, 'utf8');
+      assertScaffoldWriteDestination(target, dest, 'file');
+      writeFileNoFollow(dest, content, 'scaffold file', rel);
+      assertScaffoldWriteDestination(target, dest, 'file');
     }
   }
 
@@ -510,23 +514,25 @@ export function initializeCleanScaffold(options: CleanInitOptions): CleanInitRes
     const fileName = instructions === 'claude' ? 'CLAUDE.md' : 'AGENTS.md';
     const dest = join(target, fileName);
     assertScaffoldWriteDestination(target, dest, 'file');
-    if (!existsSync(dest)) {
-      writeFileSync(dest, standaloneInstructionFile(fileName), 'utf8');
-    } else {
-      const { content } = upsertManagedBlock(readFileSync(dest, 'utf8'), fileName);
-      writeFileSync(dest, content, 'utf8');
-    }
+    const content = !existsSync(dest)
+      ? standaloneInstructionFile(fileName)
+      : upsertManagedBlock(readFileSync(dest, 'utf8'), fileName).content;
+    writeFileNoFollow(dest, content, 'instruction file', fileName);
+    assertScaffoldWriteDestination(target, dest, 'file');
   }
 
   const skillPath = resolveCleanSkillPath(target, skill, options.skillDir);
   if (skillPath) {
-    if (skill === 'repo' && !options.skillDir) {
-      assertScaffoldWriteDestination(target, skillPath, 'file');
-    } else {
-      rejectSymlinkedExistingPath(skillPath);
-    }
-    mkdirSync(dirname(skillPath), { recursive: true });
-    writeFileSync(skillPath, cleanSkillContent(), 'utf8');
+    const normalizedSkillPath = normalizeKnownSystemAlias(skillPath);
+    const verifySkillPath = () => {
+      if (skill === 'repo' && !options.skillDir) assertScaffoldWriteDestination(target, normalizedSkillPath, 'file');
+      else rejectSymlinkedExistingPath(normalizedSkillPath);
+    };
+    verifySkillPath();
+    mkdirSync(dirname(normalizedSkillPath), { recursive: true });
+    verifySkillPath();
+    writeFileNoFollow(normalizedSkillPath, cleanSkillContent(), 'skill file', normalizedSkillPath);
+    verifySkillPath();
   }
 
   return {

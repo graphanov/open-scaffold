@@ -73,8 +73,8 @@ describe('generated scaffold is offline-clean', () => {
       unpinnedOpenScaffoldRefs(
         [
           'npx open-scaffold@0',
-          'npx open-scaffold@0.40.x',
-          'npx open-scaffold@^0.40.0',
+          'npx open-scaffold@0.41.x',
+          'npx open-scaffold@^0.41.0',
           'npx open-scaffold@latest',
           'npx --yes open-scaffold',
           'npm install -g open-scaffold',

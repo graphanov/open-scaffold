@@ -65,6 +65,21 @@ export function createSafeOutputRoot(repoRoot: string, outDir: string, label = '
   return { root, absolutePath, relativePath };
 }
 
+export function writeFileNoFollow(absolutePath: string, content: string, label = 'file path', displayPath = absolutePath): string {
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
+  let handle: number | null = null;
+  try {
+    handle = openSync(absolutePath, flags, 0o666);
+    writeSync(handle, content, undefined, 'utf8');
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'ELOOP') throw new Error(`${label} must not be a symlink: ${displayPath}`);
+    throw error;
+  } finally {
+    if (handle !== null) closeSync(handle);
+  }
+  return absolutePath;
+}
+
 export function writeFileUnder(root: string, relativePath: string, content: string, label = 'artifact path'): string {
   assertSafeRelativePath(relativePath, label);
   const base = realOrResolve(root);
@@ -73,17 +88,7 @@ export function writeFileUnder(root: string, relativePath: string, content: stri
   mkdirSync(dirname(target), { recursive: true });
   assertNoSymlinkComponents(base, dirname(target), label);
   assertNoSymlinkComponents(base, target, label);
-  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0);
-  let handle: number | null = null;
-  try {
-    handle = openSync(target, flags, 0o666);
-    writeSync(handle, content, undefined, 'utf8');
-  } catch (error) {
-    if ((error as { code?: string })?.code === 'ELOOP') throw new Error(`${label} must not be a symlink: ${relativePath}`);
-    throw error;
-  } finally {
-    if (handle !== null) closeSync(handle);
-  }
+  writeFileNoFollow(target, content, label, relativePath);
   assertNoSymlinkComponents(base, target, label);
   return target;
 }

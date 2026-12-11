@@ -63,7 +63,7 @@ describe('public positioning and honesty boundaries (v0.40.0)', () => {
       dependencies?: Record<string, string>;
       bin?: Record<string, string>;
     };
-    expect(pkg.version).toBe('0.40.0');
+    expect(pkg.version).toBe('0.41.0');
     expect(pkg.dependencies).toBeUndefined();
     expect(pkg.bin).toEqual({
       osc: 'dist/cli.js',

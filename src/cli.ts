@@ -287,10 +287,11 @@ function statusCommand(args: string[]): void {
     ? `${status.shift_handover.path} (${status.shift_handover.has_next_step ? 'has Next Step' : 'no Next Step'})`
     : `none yet (would write ${status.shift_handover.path})`;
   const damagedSuffix = status.checks.damaged_skipped ? `; ${status.checks.damaged_skipped} damaged skipped` : '';
+  const trackedSuffix = status.checks.tracked_skipped ? `; ${status.checks.tracked_skipped} tracked ignored` : '';
   const checksLine =
     status.checks.total === 0
-      ? `none recorded on this branch${damagedSuffix}`
-      : `${status.checks.total} total (${status.checks.passing} pass, ${status.checks.failing} fail; ${status.checks.unchanged} unchanged, ${status.checks.handover_only_changed} handover-only, ${status.checks.changed} changed${damagedSuffix})`;
+      ? `none recorded on this branch${damagedSuffix}${trackedSuffix}`
+      : `${status.checks.total} total (${status.checks.passing} pass, ${status.checks.failing} fail; ${status.checks.unchanged} unchanged, ${status.checks.handover_only_changed} handover-only, ${status.checks.changed} changed${damagedSuffix}${trackedSuffix})`;
   console.log(
     [
       `Notebook: ${status.initialized ? 'initialized (.osc/)' : 'not initialized (run `osc init`)'}`,

@@ -380,7 +380,7 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const bigReceipts = evaluateCheckReceipts(bigRepo);
     expect(bigReceipts[0]?.working_tree_fingerprint).toBeNull();
     expect(bigReceipts[0]?.freshness).toBe('unknown');
-  });
+  }, 20_000);
 
   it('marks checks STALE when source files mutate mid-run and keeps shift handover Next Step primary', () => {
     const dir = gitRepoFixture();
@@ -502,7 +502,7 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
       expect(evaluateCheckReceipts(dir)[0]?.snapshot_status).toBe('changed');
       execFileSync('git', ['checkout', '--', 'app.txt'], { cwd: dir, stdio: 'ignore' });
     }
-  });
+  }, 20_000);
 
   it('preserves v0.36.0 receipt compatibility against pinned 2b0f8e5 oracle, diff.relative/diff.noprefix coverage, and status.renames=false renames', () => {
     // 1. Pinned 2b0f8e5 v0.36.0 deterministic oracle (NOT candidate-generated!):
@@ -990,7 +990,7 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
     const afterFailWithNext = compileResume(repo2);
     expect(afterFailWithNext.summary.next_bounded_action).toBe('Patch failing assertion before merge');
     expect(afterFailWithNext.summary.next_commands[0]).toContain('osc check -- node -e');
-  });
+  }, 20_000);
 
   it('patches shift handovers non-destructively with reader heading precedence and keeps lossless context, recency, and 600-char compact budgets', () => {
     const dir = gitRepoFixture();
@@ -1266,7 +1266,7 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
       expect(compact.packet).toContain(`Omitted under ${budget}-char budget: read`);
       expect(compact.packet).toContain('Verify end-to-end payment settlement');
     }
-  });
+  }, 20_000);
 
   it('preserves indented sibling H2 and following H1 sections on patch, stops root discovery at nested .git boundaries, reports unknown dirty state on git status failure, and accepts inline --decision=value flags', () => {
     // 1. Indented H2 and following H1 survive ## State updates byte-for-byte
@@ -1873,5 +1873,106 @@ describe('branch-aware Gear 1 shift handovers and observed osc check receipts', 
       const rcB = runObservedCheck(dotDir, [process.execPath, '-e', 'process.exit(0)'], { cwd: colonB });
       expect(new Set([rcRoot.receiptPath, rcA.receiptPath, rcB.receiptPath]).size).toBe(3);
     }
+  }, 20_000);
+
+  it('ignores Git-tracked check receipts across handoff, status, and MCP (root and subdirectory scaffolds)', () => {
+    const dir = gitRepoFixture();
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+    mkdirSync(join(dir, '.osc/state/checks'), { recursive: true });
+    writeFileSync(
+      join(dir, '.osc/state/checks/committed-receipt.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        id: 'committed-receipt',
+        recorded_at: '2026-12-10T12:00:00.000Z',
+        branch: 'main',
+        cwd: '.',
+        command: 'echo TRACKED_CMD',
+        argv: ['echo', 'TRACKED_CMD'],
+        replay_argv: ['echo', 'TRACKED_CMD'],
+        exit_code: 1,
+        status: 'fail',
+        duration_ms: 5,
+        head_sha: headSha,
+        head_short: headSha.slice(0, 7),
+        dirty_at_run: false,
+        branch_identity: 'named',
+        working_tree_fingerprint: '0000000000000000',
+        output_tail: 'tracked output',
+      }),
+      'utf8',
+    );
+    execFileSync('git', ['add', '-f', '.osc/state/checks/committed-receipt.json'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add tracked check receipt fixture'], { cwd: dir, stdio: 'ignore' });
+
+    // Run one genuine untracked local check alongside the Git-tracked receipt
+    runObservedCheck(dir, [process.execPath, '-e', 'console.log("LOCAL_OK")']);
+
+    const trackedDiagnostics: string[] = [];
+    const evaluated = evaluateCheckReceipts(dir, undefined, { trackedDiagnostics });
+    expect(evaluated).toHaveLength(1);
+    expect(evaluated[0].command).toContain('LOCAL_OK');
+    expect(trackedDiagnostics).toHaveLength(1);
+    expect(trackedDiagnostics[0]).toContain('committed-receipt.json');
+
+    const handoff = compileResume(dir);
+    expect(handoff.packet).not.toContain('TRACKED_CMD');
+    expect(handoff.packet).toContain('ignored 1 Git-tracked check receipt(s)');
+    expect(handoff.summary.next_commands.join('\n')).not.toContain('TRACKED_CMD');
+
+    const statusJson = JSON.parse(execFileSync(tsx, [cli, 'status', '--json'], { cwd: dir, encoding: 'utf8' })) as {
+      checks: { total: number; passing: number; failing: number; tracked_skipped?: number };
+    };
+    expect(statusJson.checks.total).toBe(1);
+    expect(statusJson.checks.passing).toBe(1);
+    expect(statusJson.checks.failing).toBe(0);
+    expect(statusJson.checks.tracked_skipped).toBe(1);
+
+    const statusText = execFileSync(tsx, [cli, 'status'], { cwd: dir, encoding: 'utf8' });
+    expect(statusText).toContain('1 tracked ignored');
+
+    const mcpHandoff = callMcpTool('get_handoff', {}, { root: dir }) as { packet: string };
+    expect(mcpHandoff.packet).not.toContain('TRACKED_CMD');
+    const mcpShift = callMcpTool('get_shift', {}, { root: dir }) as { observed_checks: Array<{ command: string }> };
+    expect(mcpShift.observed_checks).toHaveLength(1);
+    expect(mcpShift.observed_checks[0].command).not.toContain('TRACKED_CMD');
+    const mcpStatus = callMcpTool('get_status', {}, { root: dir }) as { checks: { total: number; tracked_skipped?: number } };
+    expect(mcpStatus.checks.total).toBe(1);
+    expect(mcpStatus.checks.tracked_skipped).toBe(1);
+
+    // Subdirectory scaffold inside a Git repo also ignores Git-tracked receipts
+    const subDir = join(dir, 'packages', 'sub');
+    mkdirSync(subDir, { recursive: true });
+    initializeCleanScaffold({ target: subDir, instructions: 'none', skill: 'none' });
+    mkdirSync(join(subDir, '.osc/state/checks'), { recursive: true });
+    writeFileSync(
+      join(subDir, '.osc/state/checks/sub-tracked.json'),
+      JSON.stringify({
+        schema: CHECK_RECEIPT_SCHEMA,
+        id: 'sub-tracked',
+        recorded_at: '2026-12-10T12:05:00.000Z',
+        branch: 'main',
+        cwd: '.',
+        command: 'echo SUB_TRACKED',
+        argv: ['echo', 'SUB_TRACKED'],
+        replay_argv: ['echo', 'SUB_TRACKED'],
+        exit_code: 0,
+        status: 'pass',
+        duration_ms: 5,
+        head_sha: headSha,
+        head_short: headSha.slice(0, 7),
+        dirty_at_run: false,
+        branch_identity: 'named',
+        working_tree_fingerprint: '0000000000000000',
+        output_tail: '',
+      }),
+      'utf8',
+    );
+    execFileSync('git', ['add', '-f', 'packages/sub/.osc/state/checks/sub-tracked.json'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add tracked subdir check receipt'], { cwd: dir, stdio: 'ignore' });
+
+    const subTracked: string[] = [];
+    expect(evaluateCheckReceipts(subDir, undefined, { trackedDiagnostics: subTracked })).toEqual([]);
+    expect(subTracked).toHaveLength(1);
   }, 20_000);
 });

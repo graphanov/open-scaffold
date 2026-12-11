@@ -35,7 +35,7 @@ If you work with AI coding tools every day, you have probably hit these four hea
 Install the CLI once, pinned to a reviewed release:
 
 ```bash
-npm install --global open-scaffold@0.40.0
+npm install --global open-scaffold@0.41.0
 ```
 
 Set up your repo:
@@ -67,7 +67,7 @@ osc handoff
 osc status
 ```
 
-If you cannot install globally, run the pinned version directly: `npx open-scaffold@0.40.0 <command>`. Pin the exact version across sessions; avoid unpinned `npx` or `@latest`.
+If you cannot install globally, run the pinned version directly: `npx open-scaffold@0.41.0 <command>`. Pin the exact version across sessions; avoid unpinned `npx` or `@latest`.
 
 Want the habit without installing the CLI? Read [`SKILL.md`](SKILL.md) — it works with plain Markdown files too.
 
